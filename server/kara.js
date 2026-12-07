@@ -7,6 +7,11 @@
 // answers Kara recorded along the way, and the check-in report generated at the
 // end. The exact request behind every question is kept in a per-check-in file
 // so super admins can inspect it, and they can regenerate the current question.
+//
+// A check-in can run as a dry run: changes to the objective tree that the
+// person accepts are staged on the check-in instead of applied, and they choose
+// at the end to commit them (all at once) or discard them. Either way the
+// transcript, answers and report are kept.
 
 import Anthropic from '@anthropic-ai/sdk';
 import { readFileSync, writeFileSync, existsSync, mkdirSync, unlinkSync } from 'fs';
@@ -229,6 +234,8 @@ export function registerKaraRoutes(app, { requireAuth, getUsers, saveUsers, getO
     id: c.id,
     title: c.title || null,
     public: !!c.public,
+    dryRun: !!c.dryRun,
+    pendingChanges: (c.staged || []).filter(x => x.status === 'staged').length,
     goal: c.goal,
     status: c.status,
     createdAt: c.createdAt,
@@ -243,6 +250,8 @@ export function registerKaraRoutes(app, { requireAuth, getUsers, saveUsers, getO
     id: c.id,
     title: c.title || null,
     public: !!c.public,
+    dryRun: !!c.dryRun,
+    staged: c.staged || [],
     goal: c.goal,
     status: c.status,
     createdAt: c.createdAt,
@@ -331,10 +340,12 @@ export function registerKaraRoutes(app, { requireAuth, getUsers, saveUsers, getO
     return lines.join('\n');
   }
 
+  const DRY_RUN_NOTE = '<mode>\nThis check-in is a dry run. Objectives the person accepts are staged, not created: they appear in the app only if the person commits the staged changes at the end of the check-in, and are dropped if they discard them. Propose objectives as usual.\n</mode>\n\n';
+
   function apiMessages(checkin) {
     const messages = [{
       role: 'user',
-      content: `<okr_context>\n${checkin.context}\n</okr_context>\n\n<goal>\n${checkin.goal}\n</goal>\n\nStart the check-in.`,
+      content: `<okr_context>\n${checkin.context}\n</okr_context>\n\n<goal>\n${checkin.goal}\n</goal>\n\n${checkin.dryRun ? DRY_RUN_NOTE : ''}Start the check-in.`,
     }];
     for (const m of checkin.messages) {
       messages.push(m.role === 'kara'
@@ -381,13 +392,55 @@ export function registerKaraRoutes(app, { requireAuth, getUsers, saveUsers, getO
       for (const w of words) score += (title.includes(w) ? 2 : 0) + (desc.includes(w) ? 1 : 0);
       return { o, score };
     }).filter(x => x.score > 0).sort((a, b) => b.score - a.score).slice(0, 15);
-    if (!scored.length) return `No objectives match "${block.input?.query}".`;
-    return scored.map(({ o }) => {
-      const period = data.periods.find(p => p.id === o.periodId)?.name || 'no period';
-      const owner = users.find(u => u.id === o.ownerId)?.name;
-      return `- "${o.title}" [${o.isKeyResult ? 'key result' : o.type || o.level}, period ${period}, ${o.workflowStatus}${owner ? `, owner ${owner}` : ''}]`;
-    }).join('\n');
+    // In a dry run, objectives staged so far count as existing.
+    const staged = (checkin.staged || []).filter(x => x.status === 'staged' && words.some(w => x.title.toLowerCase().includes(w)));
+    if (!scored.length && !staged.length) return `No objectives match "${block.input?.query}".`;
+    return [
+      ...staged.map(x => `- "${x.title}" [${x.type}, period ${x.periodName}, staged in this dry run, not created yet]`),
+      ...scored.map(({ o }) => {
+        const period = data.periods.find(p => p.id === o.periodId)?.name || 'no period';
+        const owner = users.find(u => u.id === o.ownerId)?.name;
+        return `- "${o.title}" [${o.isKeyResult ? 'key result' : o.type || o.level}, period ${period}, ${o.workflowStatus}${owner ? `, owner ${owner}` : ''}]`;
+      }),
+    ].join('\n');
   }
+
+  // A new objective created from a Kara check-in (accepted live, or committed
+  // from a dry run).
+  function newObjective({ org, user, email, title, type, period, at }) {
+    return {
+      id: generateId(),
+      orgId: org.id,
+      createdBy: email,
+      shared: true,
+      title,
+      level: 'individual',
+      type,
+      ownerId: user?.id,
+      periodId: period.id,
+      progress: 0,
+      status: 'behind',
+      workflowStatus: 'todo',
+      createdAt: at,
+      updatedAt: at,
+      history: [{
+        id: generateId(),
+        timestamp: at,
+        userEmail: email,
+        action: 'created',
+        changes: [
+          { field: 'title', newValue: title },
+          { field: 'level', newValue: 'individual' },
+          { field: 'type', newValue: type },
+          { field: 'period', newValue: period.name },
+          { field: 'source', newValue: 'Kara check-in' },
+        ],
+      }],
+    };
+  }
+
+  // The proposal message a staged change came from.
+  const proposalOf = (checkin, change) => checkin.messages.find(m => m.proposal?.stagedId === change.id);
 
   async function karaTurn(checkin, { regenerated = false } = {}) {
     const request = {
@@ -455,6 +508,12 @@ export function registerKaraRoutes(app, { requireAuth, getUsers, saveUsers, getO
     const answers = checkin.answers.length
       ? checkin.answers.map(a => `- [${a.topic}] ${a.question} → ${a.answer}`).join('\n')
       : '(none recorded)';
+    const STAGED_STATE = { staged: 'staged, awaiting commit or discard', committed: 'committed (created)', discarded: 'discarded (not created)' };
+    const staged = checkin.dryRun
+      ? `<dry_run_changes>\nThis check-in was a dry run: accepted objectives were staged, not created.\n${
+        (checkin.staged || []).map(x => `- Create "${x.title}" (${x.type}, ${x.periodName}): ${STAGED_STATE[x.status] || x.status}`).join('\n') || '(no changes staged)'
+      }\n</dry_run_changes>\n\n`
+      : '';
     const response = await getClient().beta.messages.create({
       model: KARA_MODEL,
       max_tokens: 16000,
@@ -465,7 +524,7 @@ export function registerKaraRoutes(app, { requireAuth, getUsers, saveUsers, getO
       system: reportSystemPrompt(checkin.playbook),
       messages: [{
         role: 'user',
-        content: `<okr_context>\n${checkin.context}\n</okr_context>\n\n<goal>\n${checkin.goal}\n</goal>\n\n<recorded_answers>\n${answers}\n</recorded_answers>\n\n<conversation>\n${transcript}\n</conversation>\n\nWrite the check-in report.`,
+        content: `<okr_context>\n${checkin.context}\n</okr_context>\n\n<goal>\n${checkin.goal}\n</goal>\n\n<recorded_answers>\n${answers}\n</recorded_answers>\n\n<conversation>\n${transcript}\n</conversation>\n\n${staged}Write the check-in report.`,
       }],
     });
     assertAnswered(response);
@@ -583,6 +642,7 @@ export function registerKaraRoutes(app, { requireAuth, getUsers, saveUsers, getO
       email: req.user.email,
       goal,
       status: 'active',
+      ...(req.body?.dryRun === true && { dryRun: true, staged: [] }),
       createdAt: now,
       updatedAt: now,
       playbook: getPlaybook().content,
@@ -647,39 +707,18 @@ export function registerKaraRoutes(app, { requireAuth, getUsers, saveUsers, getO
       if (!title) return res.status(400).json({ error: 'The objective needs a title.' });
       if (!OBJECTIVE_TYPES.includes(type)) return res.status(400).json({ error: 'Pick a type for the objective.' });
       if (!period) return res.status(400).json({ error: 'Pick a period for the objective.' });
-      const objective = {
-        id: generateId(),
-        orgId: org.id,
-        createdBy: req.user.email,
-        shared: true,
-        title,
-        level: 'individual',
-        type,
-        ownerId: user?.id,
-        periodId: period.id,
-        progress: 0,
-        status: 'behind',
-        workflowStatus: 'todo',
-        createdAt: at,
-        updatedAt: at,
-        history: [{
-          id: generateId(),
-          timestamp: at,
-          userEmail: req.user.email,
-          action: 'created',
-          changes: [
-            { field: 'title', newValue: title },
-            { field: 'level', newValue: 'individual' },
-            { field: 'type', newValue: type },
-            { field: 'period', newValue: period.name },
-            { field: 'source', newValue: 'Kara check-in' },
-          ],
-        }],
-      };
-      data.objectives.push(objective);
-      saveOKRData(data);
-      last.proposal = { ...last.proposal, status: 'created', title, type, period: period.name, objectiveId: objective.id };
-      reply = `Yes, create it. (Created the objective "${title}", type ${type}, period ${period.name}.)`;
+      if (checkin.dryRun) {
+        const change = { id: newId('ks'), action: 'create_objective', title, type, periodId: period.id, periodName: period.name, status: 'staged', at };
+        checkin.staged = [...(checkin.staged || []), change];
+        last.proposal = { ...last.proposal, status: 'staged', title, type, period: period.name, stagedId: change.id };
+        reply = `Yes, create it. (Staged the objective "${title}", type ${type}, period ${period.name}. This is a dry run, so it is created only if I commit the staged changes at the end.)`;
+      } else {
+        const objective = newObjective({ org, user, email: req.user.email, title, type, period, at });
+        data.objectives.push(objective);
+        saveOKRData(data);
+        last.proposal = { ...last.proposal, status: 'created', title, type, period: period.name, objectiveId: objective.id };
+        reply = `Yes, create it. (Created the objective "${title}", type ${type}, period ${period.name}.)`;
+      }
     } else {
       last.proposal = { ...last.proposal, status: 'declined' };
       reply = "No, don't create it.";
@@ -779,6 +818,50 @@ export function registerKaraRoutes(app, { requireAuth, getUsers, saveUsers, getO
     const record = readPrompts(checkin.id)[req.params.messageId];
     if (!record) return res.status(404).json({ error: 'No prompt was recorded for this message.' });
     res.json(record);
+  });
+
+  // Dry run: apply every staged change to the objective tree, all or nothing.
+  app.post('/api/kara/checkins/:id/changes/commit', requireAuth, (req, res) => {
+    const checkin = getCheckins(req.user.email).find(c => c.id === req.params.id);
+    if (!checkin) return res.status(404).json({ error: 'Check-in not found' });
+    const pending = (checkin.staged || []).filter(x => x.status === 'staged');
+    if (!pending.length) return res.status(409).json({ error: 'There are no staged changes to commit.' });
+    const { org, data, user } = visibleObjectives(req.user.email);
+    if (!org) return res.status(403).json({ error: 'No organization found' });
+    const periodFor = (x) => data.periods.find(p => p.id === x.periodId && p.orgId === org.id && !p.archived);
+    const stale = pending.filter(x => !periodFor(x));
+    if (stale.length) {
+      return res.status(409).json({ error: `Nothing was committed: the period of ${stale.map(x => `"${x.title}"`).join(', ')} no longer exists or is archived.` });
+    }
+    const at = new Date().toISOString();
+    for (const x of pending) {
+      const objective = newObjective({ org, user, email: req.user.email, title: x.title, type: x.type, period: periodFor(x), at });
+      data.objectives.push(objective);
+      Object.assign(x, { status: 'committed', objectiveId: objective.id, resolvedAt: at });
+      const m = proposalOf(checkin, x);
+      if (m) m.proposal = { ...m.proposal, status: 'created', objectiveId: objective.id };
+    }
+    saveOKRData(data);
+    checkin.updatedAt = at;
+    saveCheckin(req.user.email, checkin);
+    res.json({ checkin: clientCheckin(checkin) });
+  });
+
+  // Dry run: drop every staged change. The transcript, answers and report stay.
+  app.post('/api/kara/checkins/:id/changes/discard', requireAuth, (req, res) => {
+    const checkin = getCheckins(req.user.email).find(c => c.id === req.params.id);
+    if (!checkin) return res.status(404).json({ error: 'Check-in not found' });
+    const pending = (checkin.staged || []).filter(x => x.status === 'staged');
+    if (!pending.length) return res.status(409).json({ error: 'There are no staged changes to discard.' });
+    const at = new Date().toISOString();
+    for (const x of pending) {
+      Object.assign(x, { status: 'discarded', resolvedAt: at });
+      const m = proposalOf(checkin, x);
+      if (m) m.proposal = { ...m.proposal, status: 'discarded' };
+    }
+    checkin.updatedAt = at;
+    saveCheckin(req.user.email, checkin);
+    res.json({ checkin: clientCheckin(checkin) });
   });
 
   // Generate (or regenerate) the check-in report from the conversation so far.

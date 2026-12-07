@@ -15,6 +15,8 @@ interface CheckinSummary {
   id: string;
   title: string | null;
   public: boolean;
+  dryRun: boolean;
+  pendingChanges: number;
   goal: string;
   status: CheckinStatus;
   createdAt: string;
@@ -31,8 +33,20 @@ interface Proposal {
   type: string;
   period: string;
   reason?: string;
-  status: 'pending' | 'created' | 'declined' | 'skipped';
+  status: 'pending' | 'created' | 'declined' | 'skipped' | 'staged' | 'discarded';
   objectiveId?: string;
+}
+
+// A change held back by a dry-run check-in until it is committed or discarded.
+interface StagedChange {
+  id: string;
+  action: 'create_objective';
+  title: string;
+  type: string;
+  periodName: string;
+  status: 'staged' | 'committed' | 'discarded';
+  at: string;
+  resolvedAt?: string;
 }
 
 type ProposalDecision = { accept: false } | { accept: true; title: string; type: string; periodId: string };
@@ -52,6 +66,8 @@ interface Checkin {
   id: string;
   title: string | null;
   public: boolean;
+  dryRun: boolean;
+  staged: StagedChange[];
   goal: string;
   status: CheckinStatus;
   createdAt: string;
@@ -132,8 +148,9 @@ export function KaraPage({ onExit }: { onExit: () => void }) {
   const [current, setCurrent] = useState<Checkin | null>(null);
   const [pane, setPane] = useState<Pane>('start');
   const [goal, setGoal] = useState(DEFAULT_GOAL);
+  const [dryRun, setDryRun] = useState(false);
   const [draft, setDraft] = useState('');
-  const [busy, setBusy] = useState<null | 'starting' | 'speaking' | 'replying' | 'reporting' | 'regenerating'>(null);
+  const [busy, setBusy] = useState<null | 'starting' | 'speaking' | 'replying' | 'reporting' | 'regenerating' | 'committing' | 'discarding'>(null);
   const [promptFor, setPromptFor] = useState<{ messageId: string; label: string } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [titleDraft, setTitleDraft] = useState<string | null>(null);
@@ -190,7 +207,8 @@ export function KaraPage({ onExit }: { onExit: () => void }) {
     setCurrent(c);
     setCheckins(list => {
       const summary: CheckinSummary = {
-        id: c.id, title: c.title, public: c.public, goal: c.goal, status: c.status, createdAt: c.createdAt, updatedAt: c.updatedAt,
+        id: c.id, title: c.title, public: c.public, dryRun: c.dryRun,
+        pendingChanges: c.staged.filter(x => x.status === 'staged').length, goal: c.goal, status: c.status, createdAt: c.createdAt, updatedAt: c.updatedAt,
         messageCount: c.messages.length, hasReport: !!c.report,
       };
       const rest = list.filter(x => x.id !== c.id);
@@ -211,7 +229,7 @@ export function KaraPage({ onExit }: { onExit: () => void }) {
   };
 
   const start = () => run('starting', async () => {
-    const data = await api<{ checkin: Checkin }>('/checkins', { method: 'POST', body: JSON.stringify({ goal }) });
+    const data = await api<{ checkin: Checkin }>('/checkins', { method: 'POST', body: JSON.stringify({ goal, dryRun }) });
     showCheckin(data.checkin);
     setPane('chat');
   });
@@ -249,7 +267,7 @@ export function KaraPage({ onExit }: { onExit: () => void }) {
         throw e;
       } finally {
         // A new objective should show up in the rest of the app.
-        if (decision.accept) fetchData();
+        if (decision.accept && !current.dryRun) fetchData();
       }
     });
   };
@@ -269,6 +287,18 @@ export function KaraPage({ onExit }: { onExit: () => void }) {
         if (data) showCheckin(data.checkin);
         throw e;
       }
+    });
+  };
+
+  // Dry run: apply every staged change, or drop them all.
+  const resolveChanges = (how: 'commit' | 'discard') => {
+    if (!current) return;
+    const n = current.staged.filter(x => x.status === 'staged').length;
+    if (how === 'discard' && !window.confirm(`Discard ${n === 1 ? 'the staged change' : `all ${n} staged changes`}? The conversation and report are kept.`)) return;
+    run(how === 'commit' ? 'committing' : 'discarding', async () => {
+      const data = await api<{ checkin: Checkin }>(`/checkins/${current.id}/changes/${how}`, { method: 'POST' });
+      showCheckin(data.checkin);
+      if (how === 'commit') fetchData();
     });
   };
 
@@ -345,7 +375,7 @@ export function KaraPage({ onExit }: { onExit: () => void }) {
   // Switching sessions drops an unfinished rename.
   useEffect(() => { setTitleDraft(null); setLinkCopied(false); }, [current?.id]);
 
-  const newCheckin = () => { setCurrent(null); setGoal(DEFAULT_GOAL); setPane('start'); setError(null); };
+  const newCheckin = () => { setCurrent(null); setGoal(DEFAULT_GOAL); setDryRun(false); setPane('start'); setError(null); };
 
   const tab = (p: Pane, label: string) => (
     <button
@@ -420,8 +450,12 @@ export function KaraPage({ onExit }: { onExit: () => void }) {
                   <p className="text-sm text-gray-800 truncate">
                     {c.title || c.goal}
                     {c.public && <span className="ml-1.5 text-[10px] uppercase tracking-wide text-green-700">Public</span>}
+                    {c.dryRun && <span className="ml-1.5 text-[10px] uppercase tracking-wide text-amber-700">Dry run</span>}
                   </p>
-                  <p className="text-xs text-gray-500">{fmtDate(c.createdAt)} · {STATUS_LABEL[c.status]}</p>
+                  <p className="text-xs text-gray-500">
+                    {fmtDate(c.createdAt)} · {STATUS_LABEL[c.status]}
+                    {c.pendingChanges > 0 && <span className="text-amber-700"> · {c.pendingChanges} uncommitted</span>}
+                  </p>
                 </div>
                 <button
                   onClick={(e) => { e.stopPropagation(); remove(c.id); }}
@@ -466,6 +500,14 @@ export function KaraPage({ onExit }: { onExit: () => void }) {
                 <>
                   <div className="flex items-center gap-1.5 min-w-0">
                     <h2 className="text-lg font-semibold text-gray-900 truncate">{current.title || current.goal}</h2>
+                    {current.dryRun && (
+                      <span
+                        title="Changes to your objectives are staged, and applied only if you commit them"
+                        className="flex-shrink-0 px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase tracking-wide bg-amber-100 text-amber-800"
+                      >
+                        Dry run
+                      </span>
+                    )}
                     <button
                       onClick={() => setTitleDraft(current.title || current.goal)}
                       title="Rename this session"
@@ -536,6 +578,21 @@ export function KaraPage({ onExit }: { onExit: () => void }) {
                     rows={3}
                     className="mt-1 w-full border border-gray-300 rounded-md px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-violet-500"
                   />
+                </label>
+                <label className="flex items-start gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={dryRun}
+                    onChange={(e) => setDryRun(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 rounded border-gray-300 text-violet-600 focus:ring-violet-500"
+                  />
+                  <span>
+                    <span className="text-sm font-medium text-gray-700">Dry run</span>
+                    <span className="block text-xs text-gray-500">
+                      Changes to your objectives are staged instead of applied. At the end you commit them all, or discard
+                      them and keep only the conversation and report.
+                    </span>
+                  </span>
                 </label>
                 <button
                   onClick={start}
@@ -612,7 +669,7 @@ export function KaraPage({ onExit }: { onExit: () => void }) {
                           </div>
                           <Markdown text={m.text} />
                           {m.proposal && (isCurrent && m.proposal.status === 'pending' && busy !== 'replying'
-                            ? <ProposalCard key={m.id} proposal={m.proposal} periods={periods} disabled={!!busy} onDecide={answerProposal} />
+                            ? <ProposalCard key={m.id} proposal={m.proposal} periods={periods} dryRun={current.dryRun} disabled={!!busy} onDecide={answerProposal} />
                             : <ProposalOutcome proposal={m.proposal} />)}
                           {isCurrent && busy !== 'replying' && !!m.options?.length && (
                             <div className="mt-3 flex flex-wrap gap-2">
@@ -699,6 +756,14 @@ export function KaraPage({ onExit }: { onExit: () => void }) {
                           </div>
                         )}
                       </div>
+                    )}
+                    {current.dryRun && busy !== 'replying' && busy !== 'speaking' && (
+                      <StagedChanges
+                        changes={current.staged}
+                        closed={closed}
+                        busy={busy}
+                        onResolve={resolveChanges}
+                      />
                     )}
                     <div ref={bottomRef} />
                   </div>
@@ -843,23 +908,85 @@ const PROPOSAL_OUTCOME: Record<Exclude<Proposal['status'], 'pending'>, string> =
   created: 'Created',
   declined: 'Declined',
   skipped: 'Answered instead',
+  staged: 'Staged (dry run)',
+  discarded: 'Staged, then discarded',
 };
+
+const OUTCOME_COLOR: Partial<Record<Proposal['status'], string>> = { created: 'text-green-700', staged: 'text-amber-700' };
 
 function ProposalOutcome({ proposal }: { proposal: Proposal }) {
   if (proposal.status === 'pending') return null;
   return (
-    <p className={`mt-2 text-xs ${proposal.status === 'created' ? 'text-green-700' : 'text-gray-500'}`}>
+    <p className={`mt-2 text-xs ${OUTCOME_COLOR[proposal.status] ?? 'text-gray-500'}`}>
       {PROPOSAL_OUTCOME[proposal.status]}: objective "{proposal.title}"
-      {proposal.status === 'created' && ` (${proposal.type}, ${proposal.period})`}
+      {(proposal.status === 'created' || proposal.status === 'staged') && ` (${proposal.type}, ${proposal.period})`}
     </p>
+  );
+}
+
+const STAGED_LABEL: Record<StagedChange['status'], string> = { staged: 'Staged', committed: 'Committed', discarded: 'Discarded' };
+const STAGED_COLOR: Record<StagedChange['status'], string> = { staged: 'text-amber-700', committed: 'text-green-700', discarded: 'text-gray-500' };
+
+// Dry run: the changes this check-in has held back, with the final choice to
+// commit or discard them. Emphasised once Kara has closed the check-in.
+function StagedChanges({ changes, closed, busy, onResolve }: {
+  changes: StagedChange[];
+  closed: boolean;
+  busy: string | null;
+  onResolve: (how: 'commit' | 'discard') => void;
+}) {
+  const pending = changes.filter(x => x.status === 'staged');
+  if (!changes.length) {
+    return closed ? (
+      <p className="text-center text-xs text-gray-500">Dry run: no changes to your objectives were staged.</p>
+    ) : null;
+  }
+  return (
+    <div className={`rounded-lg border p-4 ${pending.length && closed ? 'border-amber-300 bg-amber-50' : 'border-gray-200 bg-gray-50'}`}>
+      <p className="text-sm font-semibold text-gray-900">
+        {pending.length ? `Dry run: ${pending.length} uncommitted change${pending.length === 1 ? '' : 's'}` : 'Dry run changes'}
+      </p>
+      <p className="text-xs text-gray-600 mt-0.5">
+        {pending.length
+          ? 'Nothing below has been applied to your objectives yet. Commit to apply all of it, or discard it and keep only the conversation and report.'
+          : 'Every staged change has been committed or discarded.'}
+      </p>
+      <ul className="mt-2 space-y-1">
+        {changes.map(x => (
+          <li key={x.id} className="text-sm text-gray-800 flex items-baseline gap-2">
+            <span className={`text-xs font-medium w-20 flex-shrink-0 ${STAGED_COLOR[x.status]}`}>{STAGED_LABEL[x.status]}</span>
+            <span>Create objective "{x.title}" <span className="text-gray-500">({x.type}, {x.periodName})</span></span>
+          </li>
+        ))}
+      </ul>
+      {pending.length > 0 && (
+        <div className="flex justify-end gap-2 mt-3">
+          <button
+            onClick={() => onResolve('discard')}
+            disabled={!!busy}
+            className="px-3 py-1.5 rounded-md text-sm text-gray-700 border border-gray-300 bg-white hover:bg-gray-100 disabled:opacity-50"
+          >
+            {busy === 'discarding' ? 'Discarding…' : 'Discard changes'}
+          </button>
+          <button
+            onClick={() => onResolve('commit')}
+            disabled={!!busy}
+            className="px-3 py-1.5 rounded-md text-sm font-medium bg-violet-600 text-white hover:bg-violet-700 disabled:opacity-50"
+          >
+            {busy === 'committing' ? 'Committing…' : `Commit ${pending.length === 1 ? 'change' : `${pending.length} changes`}`}
+          </button>
+        </div>
+      )}
+    </div>
   );
 }
 
 // Kara's offer to create an objective. Everything is editable before it's
 // created; nothing happens until the person clicks Create.
-function ProposalCard({ proposal, periods, disabled, onDecide }: {
+function ProposalCard({ proposal, periods, dryRun, disabled, onDecide }: {
   proposal: Proposal;
   periods: Period[];
+  dryRun: boolean;
   disabled: boolean;
   onDecide: (decision: ProposalDecision) => void;
 }) {
@@ -872,7 +999,7 @@ function ProposalCard({ proposal, periods, disabled, onDecide }: {
   const field = 'mt-1 w-full border border-gray-300 rounded-md px-2 py-1.5 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-violet-500';
   return (
     <div className="mt-3 rounded-md border border-violet-200 bg-white p-3">
-      <p className="text-xs font-semibold uppercase tracking-wide text-gray-500">Create objective?</p>
+      <p className="text-xs font-semibold uppercase tracking-wide text-gray-500">Create objective?{dryRun && ' (dry run: staged until you commit)'}</p>
       {proposal.reason && <p className="text-xs text-gray-500 mt-0.5">{proposal.reason}</p>}
       <label className="block mt-2">
         <span className="text-xs text-gray-600">Title</span>
@@ -907,7 +1034,7 @@ function ProposalCard({ proposal, periods, disabled, onDecide }: {
           disabled={disabled || !title.trim() || !type || !periodId}
           className="px-3 py-1.5 rounded-md text-sm font-medium bg-violet-600 text-white hover:bg-violet-700 disabled:opacity-50"
         >
-          Create objective
+          {dryRun ? 'Stage objective' : 'Create objective'}
         </button>
       </div>
     </div>
