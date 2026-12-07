@@ -1,7 +1,7 @@
 // ============ Kara: Key Results Assistant ============
 // Kara runs a check-in conversation with a user about their objectives and key
-// results. She is steered by "Kara's playbook" (a markdown document only the
-// playbook owner may edit), a snapshot of the user's OKR context, and a goal the
+// results. She is steered by "Kara's playbook" (a markdown document everyone
+// can read and only super admins can edit), a snapshot of the user's OKR context, and a goal the
 // user picks when starting. Kara asks one question at a time; each answer
 // produces the next question. Each check-in stores its chat history, the
 // answers Kara recorded along the way, and the check-in report generated at the
@@ -12,17 +12,26 @@
 // person accepts are staged on the check-in instead of applied, and they choose
 // at the end to commit them (all at once) or discard them. Either way the
 // transcript, answers and report are kept.
+//
+// A check-in runs in one of two modes. "conversation": Kara asks one question
+// at a time. "table": Kara turns the playbook into a table up front (a row per
+// key result, a column per question) that the person fills in and submits;
+// the filled cells become the recorded answers and the report is written from
+// them. The table mode is open to people who have checked in at least once.
 
 import Anthropic from '@anthropic-ai/sdk';
 import { readFileSync, writeFileSync, existsSync, mkdirSync, unlinkSync } from 'fs';
 import { join } from 'path';
 
 const KARA_MODEL = 'claude-opus-5';
-const PLAYBOOK_OWNER = 'kumar@airmdr.com';
 const PLAYBOOK_CAP = 50000;
 const MESSAGE_CAP = 8000;
 const CHECKIN_LIMIT = 200;
 const CONTEXT_OBJECTIVE_LIMIT = 60;
+const MODES = ['conversation', 'table'];
+const TABLE_ROW_LIMIT = 40;
+const TABLE_COLUMN_LIMIT = 8;
+const CELL_CAP = 4000;
 
 const DEFAULT_PLAYBOOK = `# Kara's playbook
 
@@ -92,6 +101,59 @@ const TURN_SCHEMA = {
   required: ['message', 'recorded', 'options', 'proposal', 'done'],
   additionalProperties: false,
 };
+
+const TABLE_SCHEMA = {
+  type: 'object',
+  properties: {
+    intro: { type: 'string' },
+    columns: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          question: { type: 'string' },
+          hint: { type: 'string' },
+          options: { type: 'array', items: { type: 'string' } },
+        },
+        required: ['question', 'hint', 'options'],
+        additionalProperties: false,
+      },
+    },
+    rows: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          topic: { type: 'string' },
+          detail: { type: 'string' },
+        },
+        required: ['topic', 'detail'],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ['intro', 'columns', 'rows'],
+  additionalProperties: false,
+};
+
+function tableSystemPrompt(playbook) {
+  return `You are Kara, the Key Results Assistant in OKR Lite. You run check-ins with a team member about their objectives and key results.
+
+The program owner wrote the playbook below. It defines how a check-in should run; follow it.
+
+<playbook>
+${playbook}
+</playbook>
+
+This check-in is tabular: instead of a conversation, you prepare a table up front that the person fills in on their own, all at once. The user message holds the person's OKR data (a snapshot taken now) and the goal of this check-in.
+
+Turn the playbook into the table:
+- "columns": the questions the playbook asks about each key result, in order, as short column headings phrased as questions (at most ${TABLE_COLUMN_LIMIT}). "hint" is a few words on what a good answer holds (for example "a number or a date"), or empty. "options" lists the fixed answers when the playbook gives a set of choices for that question, otherwise empty.
+- "rows": the key results (or objectives) the goal calls for, using their exact names as "topic" (at most ${TABLE_ROW_LIMIT}). "detail" is one line on where each stands in the data (progress, status, next step). If the playbook asks about things beyond individual key results (for example, anything not captured in their objectives, or the plan for next week), add a row for each with a short topic and an empty detail.
+- "intro": one or two sentences shown above the table: what the check-in covers and how to fill it in. No greeting beyond a few words.
+
+Respond with JSON only.`;
+}
 
 // Kara looks up existing objectives with this tool before proposing a new one.
 const TOOLS = [{
@@ -184,13 +246,14 @@ export function registerKaraRoutes(app, { requireAuth, getUsers, saveUsers, getO
     }
   }
 
-  // Editing is tied to the real signed-in account, so impersonating the owner
-  // doesn't grant it, and the owner keeps it while impersonating someone else.
+  // Permissions are tied to the real signed-in account, so impersonating a
+  // super admin doesn't grant them, and a super admin keeps them while
+  // impersonating someone else.
   const realEmail = (req) => (req.realUser?.email || req.user?.email || '').toLowerCase();
-  const canEditPlaybook = (req) => realEmail(req) === PLAYBOOK_OWNER;
-  // Super admins (and the playbook owner) can see the prompts behind each
-  // question and regenerate the current one.
-  const canAdmin = (req) => canEditPlaybook(req) || isSuperAdmin(realEmail(req));
+  // Super admins edit the playbook, see the prompts behind each question, and
+  // regenerate the current one. Everyone else can read the playbook.
+  const canAdmin = (req) => isSuperAdmin(realEmail(req));
+  const canEditPlaybook = canAdmin;
 
   // --- Prompt log: the exact request and response behind each Kara message,
   // one file per check-in, keyed by message id. Kept out of users.json since
@@ -234,6 +297,7 @@ export function registerKaraRoutes(app, { requireAuth, getUsers, saveUsers, getO
     id: c.id,
     title: c.title || null,
     public: !!c.public,
+    mode: c.mode || 'conversation',
     dryRun: !!c.dryRun,
     pendingChanges: (c.staged || []).filter(x => x.status === 'staged').length,
     goal: c.goal,
@@ -250,8 +314,10 @@ export function registerKaraRoutes(app, { requireAuth, getUsers, saveUsers, getO
     id: c.id,
     title: c.title || null,
     public: !!c.public,
+    mode: c.mode || 'conversation',
     dryRun: !!c.dryRun,
     staged: c.staged || [],
+    table: c.table || null,
     goal: c.goal,
     status: c.status,
     createdAt: c.createdAt,
@@ -405,6 +471,88 @@ export function registerKaraRoutes(app, { requireAuth, getUsers, saveUsers, getO
     ].join('\n');
   }
 
+  // Someone has checked in once they've answered Kara in any check-in.
+  const hasCheckedIn = (checkins) => checkins.some(c =>
+    c.messages.some(m => m.role === 'user' && !m.resume) || c.table?.submittedAt);
+
+  // Tabular check-in: Kara lays out the table from the playbook and context.
+  async function buildTable(checkin) {
+    const request = {
+      model: KARA_MODEL,
+      max_tokens: 16000,
+      betas: ['server-side-fallback-2026-07-01'],
+      fallbacks: 'default',
+      thinking: { type: 'adaptive' },
+      output_config: { effort: 'medium', format: { type: 'json_schema', schema: TABLE_SCHEMA } },
+      system: tableSystemPrompt(checkin.playbook),
+      messages: [{
+        role: 'user',
+        content: `<okr_context>\n${checkin.context}\n</okr_context>\n\n<goal>\n${checkin.goal}\n</goal>\n\nPrepare the check-in table.`,
+      }],
+    };
+    const response = await getClient().beta.messages.create(request);
+    assertAnswered(response);
+    const raw = textOf(response);
+    let out;
+    try {
+      out = JSON.parse(raw);
+    } catch {
+      throw Object.assign(new Error('Kara could not lay out the table. Try again.'), { status: 502 });
+    }
+    const str = (v) => (typeof v === 'string' ? v.trim() : '');
+    const columns = (Array.isArray(out.columns) ? out.columns : [])
+      .filter(c => str(c?.question)).slice(0, TABLE_COLUMN_LIMIT)
+      .map((c, i) => ({
+        id: `c${i + 1}`,
+        question: str(c.question),
+        hint: str(c.hint),
+        options: (Array.isArray(c.options) ? c.options : []).map(str).filter(Boolean).slice(0, 12),
+      }));
+    const rows = (Array.isArray(out.rows) ? out.rows : [])
+      .filter(r => str(r?.topic)).slice(0, TABLE_ROW_LIMIT)
+      .map((r, i) => ({ id: `r${i + 1}`, topic: str(r.topic), detail: str(r.detail) }));
+    if (!columns.length || !rows.length) {
+      throw Object.assign(new Error('Kara could not lay out the table. Try again.'), { status: 502 });
+    }
+    const at = new Date().toISOString();
+    const id = newId('km');
+    savePrompt(checkin.id, id, {
+      at,
+      request,
+      response: { model: response.model, stop_reason: response.stop_reason, usage: response.usage, text: raw },
+    });
+    const intro = str(out.intro) || 'Fill in what you can for each row, then submit.';
+    checkin.messages = [{ id, role: 'kara', text: intro, raw, at }];
+    checkin.table = { columns, rows, cells: {}, savedAt: null, submittedAt: null };
+    checkin.updatedAt = at;
+  }
+
+  // Keep only cells that belong to the table, as trimmed, capped text.
+  function cleanCells(table, cells) {
+    const out = {};
+    if (!cells || typeof cells !== 'object') return out;
+    for (const row of table.rows) {
+      for (const col of table.columns) {
+        const v = cells[row.id]?.[col.id];
+        if (typeof v === 'string' && v.trim()) (out[row.id] ||= {})[col.id] = v.slice(0, CELL_CAP);
+      }
+    }
+    return out;
+  }
+
+  // The filled-in table as text, for the report.
+  function tableTranscript(checkin) {
+    const { table } = checkin;
+    const lines = [`Kara: ${checkin.messages[0]?.text || ''}`, '', 'The person filled in this table (one block per row; empty cells left out):'];
+    for (const row of table.rows) {
+      lines.push('', `## ${row.topic}${row.detail ? ` (${row.detail})` : ''}`);
+      const filled = table.columns.filter(c => table.cells[row.id]?.[c.id]);
+      if (!filled.length) lines.push('(left blank)');
+      for (const c of filled) lines.push(`- ${c.question}: ${table.cells[row.id][c.id]}`);
+    }
+    return lines.join('\n');
+  }
+
   // A new objective created from a Kara check-in (accepted live, or committed
   // from a dry run).
   function newObjective({ org, user, email, title, type, period, at }) {
@@ -502,7 +650,7 @@ export function registerKaraRoutes(app, { requireAuth, getUsers, saveUsers, getO
   }
 
   async function writeReport(checkin) {
-    const transcript = checkin.messages
+    const transcript = checkin.table ? tableTranscript(checkin) : checkin.messages
       .map(m => (m.resume ? '(The person chose "Speak with Kara" to continue the session.)' : `${m.role === 'kara' ? 'Kara' : 'Person'}: ${m.text}`))
       .join('\n\n');
     const answers = checkin.answers.length
@@ -609,7 +757,7 @@ export function registerKaraRoutes(app, { requireAuth, getUsers, saveUsers, getO
   });
 
   app.put('/api/kara/playbook', requireAuth, (req, res) => {
-    if (!canEditPlaybook(req)) return res.status(403).json({ error: 'Only the playbook owner can edit it.' });
+    if (!canEditPlaybook(req)) return res.status(403).json({ error: 'Only super admins can edit the playbook.' });
     const { content } = req.body || {};
     if (typeof content !== 'string' || !content.trim()) return res.status(400).json({ error: 'Playbook cannot be empty.' });
     const playbook = {
@@ -622,7 +770,13 @@ export function registerKaraRoutes(app, { requireAuth, getUsers, saveUsers, getO
   });
 
   app.get('/api/kara/checkins', requireAuth, (req, res) => {
-    res.json({ checkins: getCheckins(req.user.email).map(summarize) });
+    const checkins = getCheckins(req.user.email);
+    res.json({
+      checkins: checkins.map(summarize),
+      // The tabular mode opens up after a first check-in; suggest the mode used last.
+      canUseTable: hasCheckedIn(checkins),
+      lastMode: checkins[0]?.mode || 'conversation',
+    });
   });
 
   app.get('/api/kara/checkins/:id', requireAuth, (req, res) => {
@@ -636,13 +790,19 @@ export function registerKaraRoutes(app, { requireAuth, getUsers, saveUsers, getO
     const goal = typeof req.body?.goal === 'string' && req.body.goal.trim()
       ? req.body.goal.trim().slice(0, 2000)
       : 'Weekly check-in on my objectives and key results';
+    const mode = MODES.includes(req.body?.mode) ? req.body.mode : 'conversation';
+    if (mode === 'table' && !hasCheckedIn(getCheckins(req.user.email))) {
+      return res.status(403).json({ error: 'The tabular check-in opens up after your first check-in with Kara. Start with a conversation.' });
+    }
     const now = new Date().toISOString();
     const checkin = {
       id: newId('kc'),
       email: req.user.email,
       goal,
+      mode,
       status: 'active',
-      ...(req.body?.dryRun === true && { dryRun: true, staged: [] }),
+      // A table has no proposals, so nothing to stage.
+      ...(mode === 'conversation' && req.body?.dryRun === true && { dryRun: true, staged: [] }),
       createdAt: now,
       updatedAt: now,
       playbook: getPlaybook().content,
@@ -653,7 +813,48 @@ export function registerKaraRoutes(app, { requireAuth, getUsers, saveUsers, getO
       reportAt: null,
     };
     try {
-      await karaTurn(checkin);
+      if (mode === 'table') await buildTable(checkin);
+      else await karaTurn(checkin);
+    } catch (err) {
+      return sendKaraError(res, err);
+    }
+    saveCheckin(req.user.email, checkin);
+    res.json({ checkin: clientCheckin(checkin) });
+  });
+
+  // Tabular check-in: save the cells as a draft.
+  app.put('/api/kara/checkins/:id/table', requireAuth, (req, res) => {
+    const checkin = getCheckins(req.user.email).find(c => c.id === req.params.id);
+    if (!checkin?.table) return res.status(404).json({ error: 'Check-in table not found' });
+    checkin.table.cells = cleanCells(checkin.table, req.body?.cells);
+    checkin.table.savedAt = checkin.updatedAt = new Date().toISOString();
+    saveCheckin(req.user.email, checkin);
+    res.json({ checkin: clientCheckin(checkin) });
+  });
+
+  // Tabular check-in: submit the table. Filled cells become the recorded
+  // answers (replacing those of an earlier submit), then Kara writes the
+  // report. If the report fails, the answers are kept and it can be retried.
+  app.post('/api/kara/checkins/:id/table/submit', requireAuth, async (req, res) => {
+    const checkin = getCheckins(req.user.email).find(c => c.id === req.params.id);
+    if (!checkin?.table) return res.status(404).json({ error: 'Check-in table not found' });
+    const { table } = checkin;
+    table.cells = cleanCells(table, req.body?.cells);
+    const at = new Date().toISOString();
+    const answers = [];
+    for (const row of table.rows) {
+      for (const col of table.columns) {
+        const v = table.cells[row.id]?.[col.id];
+        if (v) answers.push({ topic: row.topic, question: col.question, answer: v, at });
+      }
+    }
+    if (!answers.length) return res.status(400).json({ error: 'Fill in at least one cell before submitting.' });
+    checkin.answers = answers;
+    table.savedAt = table.submittedAt = checkin.updatedAt = at;
+    checkin.status = 'wrapping-up';
+    saveCheckin(req.user.email, checkin);
+    try {
+      await writeReport(checkin);
     } catch (err) {
       return sendKaraError(res, err);
     }
@@ -664,6 +865,7 @@ export function registerKaraRoutes(app, { requireAuth, getUsers, saveUsers, getO
   app.post('/api/kara/checkins/:id/messages', requireAuth, async (req, res) => {
     const checkin = getCheckins(req.user.email).find(c => c.id === req.params.id);
     if (!checkin) return res.status(404).json({ error: 'Check-in not found' });
+    if (checkin.table) return res.status(409).json({ error: 'This is a tabular check-in: fill in its table instead.' });
     if (checkin.status === 'completed') return res.status(409).json({ error: 'This check-in is already complete.' });
     const text = typeof req.body?.text === 'string' ? req.body.text.trim().slice(0, MESSAGE_CAP) : '';
     if (!text) return res.status(400).json({ error: 'Message is empty.' });
@@ -689,6 +891,7 @@ export function registerKaraRoutes(app, { requireAuth, getUsers, saveUsers, getO
   app.post('/api/kara/checkins/:id/proposal', requireAuth, async (req, res) => {
     const checkin = getCheckins(req.user.email).find(c => c.id === req.params.id);
     if (!checkin) return res.status(404).json({ error: 'Check-in not found' });
+    if (checkin.table) return res.status(409).json({ error: 'This is a tabular check-in: fill in its table instead.' });
     const last = checkin.messages[checkin.messages.length - 1];
     if (!last || last.role !== 'kara' || last.proposal?.status !== 'pending') {
       return res.status(409).json({ error: 'There is no pending proposal to answer.' });
@@ -743,6 +946,7 @@ export function registerKaraRoutes(app, { requireAuth, getUsers, saveUsers, getO
   app.post('/api/kara/checkins/:id/speak', requireAuth, async (req, res) => {
     const checkin = getCheckins(req.user.email).find(c => c.id === req.params.id);
     if (!checkin) return res.status(404).json({ error: 'Check-in not found' });
+    if (checkin.table) return res.status(409).json({ error: 'This is a tabular check-in: fill in its table instead.' });
     const prev = checkin.messages[checkin.messages.length - 1];
     if (prev?.proposal?.status === 'pending') prev.proposal = { ...prev.proposal, status: 'skipped' };
     checkin.email = req.user.email;
@@ -772,6 +976,7 @@ export function registerKaraRoutes(app, { requireAuth, getUsers, saveUsers, getO
   app.post('/api/kara/checkins/:id/continue', requireAuth, async (req, res) => {
     const checkin = getCheckins(req.user.email).find(c => c.id === req.params.id);
     if (!checkin) return res.status(404).json({ error: 'Check-in not found' });
+    if (checkin.table) return res.status(409).json({ error: 'This is a tabular check-in: fill in its table instead.' });
     if (checkin.messages[checkin.messages.length - 1]?.role !== 'user') {
       return res.status(409).json({ error: 'Kara has already replied.' });
     }
@@ -792,6 +997,7 @@ export function registerKaraRoutes(app, { requireAuth, getUsers, saveUsers, getO
     if (!canAdmin(req)) return res.status(403).json({ error: 'Only super admins can regenerate questions.' });
     const checkin = getCheckins(req.user.email).find(c => c.id === req.params.id);
     if (!checkin) return res.status(404).json({ error: 'Check-in not found' });
+    if (checkin.table) return res.status(409).json({ error: 'This is a tabular check-in: there is no question to regenerate.' });
     if (checkin.status === 'completed') return res.status(409).json({ error: 'This check-in is already complete.' });
     const last = checkin.messages[checkin.messages.length - 1];
     if (!last || last.role !== 'kara') return res.status(409).json({ error: "There's no unanswered question to regenerate." });

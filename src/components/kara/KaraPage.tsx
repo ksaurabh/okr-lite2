@@ -10,11 +10,13 @@ const KARA_URL = `${API_URL}/api/kara`;
 const DEFAULT_GOAL = 'Weekly check-in on my objectives and key results';
 
 type CheckinStatus = 'active' | 'wrapping-up' | 'completed';
+type CheckinMode = 'conversation' | 'table';
 
 interface CheckinSummary {
   id: string;
   title: string | null;
   public: boolean;
+  mode: CheckinMode;
   dryRun: boolean;
   pendingChanges: number;
   goal: string;
@@ -35,6 +37,16 @@ interface Proposal {
   reason?: string;
   status: 'pending' | 'created' | 'declined' | 'skipped' | 'staged' | 'discarded';
   objectiveId?: string;
+}
+
+// A tabular check-in: Kara's questions as columns, key results as rows.
+type Cells = Record<string, Record<string, string>>;
+interface CheckinTable {
+  columns: { id: string; question: string; hint: string; options: string[] }[];
+  rows: { id: string; topic: string; detail: string }[];
+  cells: Cells;
+  savedAt: string | null;
+  submittedAt: string | null;
 }
 
 // A change held back by a dry-run check-in until it is committed or discarded.
@@ -66,8 +78,10 @@ interface Checkin {
   id: string;
   title: string | null;
   public: boolean;
+  mode: CheckinMode;
   dryRun: boolean;
   staged: StagedChange[];
+  table: CheckinTable | null;
   goal: string;
   status: CheckinStatus;
   createdAt: string;
@@ -93,7 +107,7 @@ interface PromptRecord {
   response: { model?: string; stop_reason?: string; usage?: Record<string, unknown>; text: string };
 }
 
-type Pane = 'start' | 'chat' | 'report' | 'answers';
+type Pane = 'start' | 'chat' | 'table' | 'report' | 'answers';
 
 // Width of the playbook panel, remembered per browser.
 const PLAYBOOK_WIDTH_KEY = 'kara-playbook-width';
@@ -149,6 +163,9 @@ export function KaraPage({ onExit }: { onExit: () => void }) {
   const [pane, setPane] = useState<Pane>('start');
   const [goal, setGoal] = useState(DEFAULT_GOAL);
   const [dryRun, setDryRun] = useState(false);
+  const [mode, setMode] = useState<CheckinMode>('conversation');
+  const [canUseTable, setCanUseTable] = useState(false);
+  const [lastMode, setLastMode] = useState<CheckinMode>('conversation');
   const [draft, setDraft] = useState('');
   const [busy, setBusy] = useState<null | 'starting' | 'speaking' | 'replying' | 'reporting' | 'regenerating' | 'committing' | 'discarding'>(null);
   const [promptFor, setPromptFor] = useState<{ messageId: string; label: string } | null>(null);
@@ -187,8 +204,12 @@ export function KaraPage({ onExit }: { onExit: () => void }) {
 
   const loadCheckins = async () => {
     try {
-      const data = await api<{ checkins: CheckinSummary[] }>('/checkins');
+      const data = await api<{ checkins: CheckinSummary[]; canUseTable: boolean; lastMode: CheckinMode }>('/checkins');
       setCheckins(data.checkins);
+      setCanUseTable(data.canUseTable);
+      setLastMode(data.lastMode);
+      // First-timers start with a conversation; returning people get the mode they used last.
+      setMode(data.canUseTable ? data.lastMode : 'conversation');
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not load check-ins');
     }
@@ -207,7 +228,7 @@ export function KaraPage({ onExit }: { onExit: () => void }) {
     setCurrent(c);
     setCheckins(list => {
       const summary: CheckinSummary = {
-        id: c.id, title: c.title, public: c.public, dryRun: c.dryRun,
+        id: c.id, title: c.title, public: c.public, mode: c.mode, dryRun: c.dryRun,
         pendingChanges: c.staged.filter(x => x.status === 'staged').length, goal: c.goal, status: c.status, createdAt: c.createdAt, updatedAt: c.updatedAt,
         messageCount: c.messages.length, hasReport: !!c.report,
       };
@@ -229,9 +250,9 @@ export function KaraPage({ onExit }: { onExit: () => void }) {
   };
 
   const start = () => run('starting', async () => {
-    const data = await api<{ checkin: Checkin }>('/checkins', { method: 'POST', body: JSON.stringify({ goal, dryRun }) });
+    const data = await api<{ checkin: Checkin }>('/checkins', { method: 'POST', body: JSON.stringify({ goal, mode, dryRun: mode === 'conversation' && dryRun }) });
     showCheckin(data.checkin);
-    setPane('chat');
+    setPane(data.checkin.mode === 'table' ? 'table' : 'chat');
   });
 
   // Submit an answer: the typed draft, or a choice Kara offered.
@@ -335,6 +356,24 @@ export function KaraPage({ onExit }: { onExit: () => void }) {
     });
   };
 
+  // Tabular check-in: submitting records the answers and writes the report.
+  const submitTable = (cells: Cells) => {
+    if (!current) return;
+    const id = current.id;
+    run('reporting', async () => {
+      try {
+        const data = await api<{ checkin: Checkin }>(`/checkins/${id}/table/submit`, { method: 'POST', body: JSON.stringify({ cells }) });
+        showCheckin(data.checkin);
+        setPane('report');
+      } catch (e) {
+        // The answers may be saved even if the report failed; reload to show them.
+        const data = await api<{ checkin: Checkin }>(`/checkins/${id}`).catch(() => null);
+        if (data) showCheckin(data.checkin);
+        throw e;
+      }
+    });
+  };
+
   const generateReport = () => {
     if (!current) return;
     run('reporting', async () => {
@@ -347,7 +386,7 @@ export function KaraPage({ onExit }: { onExit: () => void }) {
   const open = (id: string) => run('starting', async () => {
     const data = await api<{ checkin: Checkin }>(`/checkins/${id}`);
     setCurrent(data.checkin);
-    setPane(data.checkin.report ? 'report' : 'chat');
+    setPane(data.checkin.report ? 'report' : data.checkin.mode === 'table' ? 'table' : 'chat');
   });
 
   const remove = async (id: string) => {
@@ -375,7 +414,10 @@ export function KaraPage({ onExit }: { onExit: () => void }) {
   // Switching sessions drops an unfinished rename.
   useEffect(() => { setTitleDraft(null); setLinkCopied(false); }, [current?.id]);
 
-  const newCheckin = () => { setCurrent(null); setGoal(DEFAULT_GOAL); setDryRun(false); setPane('start'); setError(null); };
+  const newCheckin = () => {
+    setCurrent(null); setGoal(DEFAULT_GOAL); setDryRun(false);
+    setMode(canUseTable ? lastMode : 'conversation'); setPane('start'); setError(null);
+  };
 
   const tab = (p: Pane, label: string) => (
     <button
@@ -451,6 +493,7 @@ export function KaraPage({ onExit }: { onExit: () => void }) {
                     {c.title || c.goal}
                     {c.public && <span className="ml-1.5 text-[10px] uppercase tracking-wide text-green-700">Public</span>}
                     {c.dryRun && <span className="ml-1.5 text-[10px] uppercase tracking-wide text-amber-700">Dry run</span>}
+                    {c.mode === 'table' && <span className="ml-1.5 text-[10px] uppercase tracking-wide text-sky-700">Tabular</span>}
                   </p>
                   <p className="text-xs text-gray-500">
                     {fmtDate(c.createdAt)} · {STATUS_LABEL[c.status]}
@@ -527,10 +570,10 @@ export function KaraPage({ onExit }: { onExit: () => void }) {
             <div className="flex items-center gap-1">
               {current && pane !== 'start' && (
                 <>
-                  {tab('chat', 'Questions')}
+                  {current.mode === 'table' ? tab('table', 'Table') : tab('chat', 'Questions')}
                   {tab('answers', `Answers (${current.answers.length})`)}
                   {current.report && tab('report', 'Report')}
-                  {current.status !== 'active' && (
+                  {current.mode !== 'table' && current.status !== 'active' && (
                     <button
                       onClick={speak}
                       disabled={!!busy}
@@ -540,14 +583,21 @@ export function KaraPage({ onExit }: { onExit: () => void }) {
                       {busy === 'speaking' ? 'Kara is getting ready…' : 'Speak with Kara'}
                     </button>
                   )}
+                  {(() => {
+                    const ready = current.mode === 'table' ? !!current.table?.submittedAt : current.messages.some(m => m.role === 'user');
+                    return (
                   <button
                     onClick={generateReport}
-                    disabled={!!busy || !current.messages.some(m => m.role === 'user')}
-                    title={current.messages.some(m => m.role === 'user') ? 'Write a check-in report from the conversation so far' : 'Answer at least one question first'}
+                    disabled={!!busy || !ready}
+                    title={ready
+                      ? `Write a check-in report from the ${current.mode === 'table' ? 'submitted table' : 'conversation so far'}`
+                      : current.mode === 'table' ? 'Submit the table first' : 'Answer at least one question first'}
                     className="ml-2 bg-violet-600 text-white px-3 py-1.5 rounded-md text-sm font-medium hover:bg-violet-700 disabled:opacity-50"
                   >
                     {busy === 'reporting' ? 'Writing report…' : current.report ? 'Regenerate report' : 'Generate report'}
                   </button>
+                    );
+                  })()}
                 </>
               )}
             </div>
@@ -566,10 +616,45 @@ export function KaraPage({ onExit }: { onExit: () => void }) {
                 <div>
                   <h3 className="text-base font-semibold text-gray-900">Check in with Kara</h3>
                   <p className="text-sm text-gray-600 mt-1">
-                    Kara looks at your current objectives and key results, asks you about them one question at a time,
-                    records your answers, and writes a check-in report when you're done.
+                    Kara looks at your current objectives and key results, asks you about them, records your answers,
+                    and writes a check-in report when you're done.
                   </p>
                 </div>
+                <fieldset>
+                  <legend className="text-sm font-medium text-gray-700">How do you want to check in?</legend>
+                  <div className="mt-1 grid grid-cols-2 gap-2">
+                    {([
+                      ['conversation', 'Conversational', 'Kara asks one question at a time and picks the next from your answer.'],
+                      ['table', 'Tabular', 'Kara lays out a table of your key results and questions; fill it in and submit.'],
+                    ] as const).map(([value, label, blurb]) => {
+                      const locked = value === 'table' && !canUseTable;
+                      const suggested = value === 'conversation' && !canUseTable;
+                      return (
+                        <label
+                          key={value}
+                          title={locked ? 'Available after your first check-in with Kara' : undefined}
+                          className={`block rounded-md border p-3 ${locked ? 'cursor-not-allowed opacity-60 border-gray-200' : 'cursor-pointer'} ${mode === value ? 'border-violet-500 bg-violet-50 ring-1 ring-violet-500' : 'border-gray-300'}`}
+                        >
+                          <span className="flex items-center gap-2">
+                            <input
+                              type="radio"
+                              name="kara-mode"
+                              value={value}
+                              checked={mode === value}
+                              disabled={locked}
+                              onChange={() => setMode(value)}
+                              className="h-4 w-4 text-violet-600 focus:ring-violet-500"
+                            />
+                            <span className="text-sm font-medium text-gray-900">{label}</span>
+                            {suggested && <span className="text-[10px] uppercase tracking-wide text-violet-700">Suggested</span>}
+                          </span>
+                          <span className="block text-xs text-gray-500 mt-1">{blurb}</span>
+                          {locked && <span className="block text-xs text-gray-500 mt-1 italic">Available after your first check-in.</span>}
+                        </label>
+                      );
+                    })}
+                  </div>
+                </fieldset>
                 <label className="block">
                   <span className="text-sm font-medium text-gray-700">What should this check-in focus on?</span>
                   <textarea
@@ -579,7 +664,7 @@ export function KaraPage({ onExit }: { onExit: () => void }) {
                     className="mt-1 w-full border border-gray-300 rounded-md px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-violet-500"
                   />
                 </label>
-                <label className="flex items-start gap-2 cursor-pointer">
+                {mode === 'conversation' && <label className="flex items-start gap-2 cursor-pointer">
                   <input
                     type="checkbox"
                     checked={dryRun}
@@ -593,13 +678,15 @@ export function KaraPage({ onExit }: { onExit: () => void }) {
                       them and keep only the conversation and report.
                     </span>
                   </span>
-                </label>
+                </label>}
                 <button
                   onClick={start}
                   disabled={!!busy}
                   className="bg-violet-600 text-white px-4 py-2 rounded-md text-sm font-medium hover:bg-violet-700 disabled:opacity-60"
                 >
-                  {busy === 'starting' ? 'Kara is reading your key results…' : 'Start check-in'}
+                  {busy === 'starting'
+                    ? mode === 'table' ? 'Kara is laying out your table…' : 'Kara is reading your key results…'
+                    : 'Start check-in'}
                 </button>
               </div>
             </div>
@@ -772,6 +859,19 @@ export function KaraPage({ onExit }: { onExit: () => void }) {
             );
           })()}
 
+          {pane === 'table' && current?.table && (
+            <TablePane
+              key={current.id}
+              checkin={current}
+              busy={busy}
+              canAdmin={!!playbook?.canAdmin}
+              onViewPrompt={(messageId) => setPromptFor({ messageId, label: 'the table' })}
+              onError={setError}
+              onCellsChange={(cells) => setCurrent(c => (c?.table && c.id === current.id ? { ...c, table: { ...c.table, cells } } : c))}
+              onSubmit={submitTable}
+            />
+          )}
+
           {pane === 'answers' && current && (
             <div className="flex-1 overflow-y-auto p-6">
               {current.answers.length === 0 ? (
@@ -871,6 +971,9 @@ export function KaraPage({ onExit }: { onExit: () => void }) {
             {playbook?.canEdit && playbookDraft === null && (
               <button onClick={() => setPlaybookDraft(playbook.content)} className="text-sm text-violet-700 hover:underline">Edit</button>
             )}
+            {playbook && !playbook.canEdit && (
+              <span className="text-xs text-gray-400 flex-shrink-0" title="Only super admins can edit the playbook">Read-only</span>
+            )}
           </header>
           <div className="flex-1 overflow-y-auto p-4">
             {!playbook ? (
@@ -900,6 +1003,153 @@ export function KaraPage({ onExit }: { onExit: () => void }) {
       {promptFor && current && (
         <PromptViewer checkinId={current.id} messageId={promptFor.messageId} label={promptFor.label} onClose={() => setPromptFor(null)} />
       )}
+    </div>
+  );
+}
+
+// Tabular check-in: the person fills in the cells (saved as a draft as they
+// type) and submits; Kara then writes the report. A submitted table can be
+// edited and submitted again.
+function TablePane({ checkin, busy, canAdmin, onViewPrompt, onError, onCellsChange, onSubmit }: {
+  checkin: Checkin;
+  busy: string | null;
+  canAdmin: boolean;
+  onViewPrompt: (messageId: string) => void;
+  onError: (message: string) => void;
+  // Keeps the page's copy current, so switching tabs and back shows the edits.
+  onCellsChange: (cells: Cells) => void;
+  onSubmit: (cells: Cells) => void;
+}) {
+  const table = checkin.table!;
+  const intro = checkin.messages[0];
+  const [cells, setCells] = useState<Cells>(table.cells);
+  const [saveState, setSaveState] = useState<'saved' | 'dirty' | 'saving'>('saved');
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const latest = useRef(cells);
+
+  const save = async () => {
+    if (timer.current) clearTimeout(timer.current);
+    timer.current = null;
+    setSaveState('saving');
+    try {
+      await api(`/checkins/${checkin.id}/table`, { method: 'PUT', body: JSON.stringify({ cells: latest.current }) });
+      setSaveState(s => (s === 'saving' ? 'saved' : s));
+    } catch (e) {
+      setSaveState('dirty');
+      onError(e instanceof Error ? e.message : 'Could not save the table');
+    }
+  };
+
+  // Save a pending draft when leaving the table.
+  useEffect(() => () => {
+    if (timer.current) {
+      clearTimeout(timer.current);
+      api(`/checkins/${checkin.id}/table`, { method: 'PUT', body: JSON.stringify({ cells: latest.current }) }).catch(() => {});
+    }
+  }, [checkin.id]);
+
+  const setCell = (rowId: string, colId: string, value: string) => {
+    const next = { ...cells, [rowId]: { ...cells[rowId], [colId]: value } };
+    setCells(next);
+    onCellsChange(next);
+    latest.current = next;
+    setSaveState('dirty');
+    if (timer.current) clearTimeout(timer.current);
+    timer.current = setTimeout(save, 1000);
+  };
+
+  const submit = () => {
+    if (timer.current) clearTimeout(timer.current);
+    timer.current = null;
+    onSubmit(cells);
+  };
+
+  const filled = table.rows.reduce((n, r) => n + table.columns.filter(c => cells[r.id]?.[c.id]?.trim()).length, 0);
+  const total = table.rows.length * table.columns.length;
+
+  return (
+    <div className="flex-1 flex flex-col min-h-0">
+      <div className="px-6 pt-5 pb-3">
+        <div className="flex items-start justify-between gap-3">
+          <Markdown text={intro?.text ?? ''} />
+          {canAdmin && intro?.id && (
+            <button onClick={() => onViewPrompt(intro.id!)} className="text-xs text-gray-500 hover:text-violet-700 hover:underline flex-shrink-0">
+              View prompt
+            </button>
+          )}
+        </div>
+      </div>
+      <div className="flex-1 overflow-auto px-6">
+        <table className="border-separate border-spacing-0 text-sm">
+          <thead>
+            <tr>
+              <th className="sticky top-0 left-0 z-20 bg-gray-50 border-y border-l border-gray-200 px-3 py-2 text-left font-semibold text-gray-700 min-w-[14rem]">
+                Key result
+              </th>
+              {table.columns.map(c => (
+                <th key={c.id} className="sticky top-0 z-10 bg-gray-50 border-y border-l border-gray-200 px-3 py-2 text-left align-top min-w-[14rem] last:border-r">
+                  <span className="block font-semibold text-gray-700">{c.question}</span>
+                  {c.hint && <span className="block text-xs font-normal text-gray-500">{c.hint}</span>}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {table.rows.map(r => (
+              <tr key={r.id}>
+                <th className="sticky left-0 z-10 bg-white border-b border-l border-gray-200 px-3 py-2 text-left align-top font-normal">
+                  <span className="block font-medium text-gray-900">{r.topic}</span>
+                  {r.detail && <span className="block text-xs text-gray-500 mt-0.5">{r.detail}</span>}
+                </th>
+                {table.columns.map(c => {
+                  const value = cells[r.id]?.[c.id] ?? '';
+                  return (
+                    <td key={c.id} className="border-b border-l border-gray-200 p-1 align-top last:border-r">
+                      {c.options.length > 0 && (
+                        <div className="flex flex-wrap gap-1 p-1">
+                          {c.options.map(o => (
+                            <button
+                              key={o}
+                              type="button"
+                              onClick={() => setCell(r.id, c.id, value === o ? '' : o)}
+                              className={`px-2 py-0.5 rounded-full border text-xs ${value === o ? 'bg-violet-600 border-violet-600 text-white' : 'border-violet-300 text-violet-800 hover:bg-violet-50'}`}
+                            >
+                              {o}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      <textarea
+                        value={value}
+                        onChange={(e) => setCell(r.id, c.id, e.target.value)}
+                        rows={c.options.length ? 1 : 3}
+                        maxLength={4000}
+                        placeholder={c.options.length ? 'Or type…' : ''}
+                        className="w-full resize-y rounded px-2 py-1.5 text-sm border border-transparent hover:border-gray-200 focus:border-violet-400 focus:outline-none focus:ring-1 focus:ring-violet-400"
+                      />
+                    </td>
+                  );
+                })}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <div className="flex items-center justify-between gap-3 px-6 py-3 border-t border-gray-200">
+        <span className="text-xs text-gray-500">
+          {filled} of {total} cells filled ·{' '}
+          {saveState === 'saving' ? 'Saving…' : saveState === 'dirty' ? 'Unsaved changes' : 'Draft saved'}
+          {table.submittedAt && ` · Submitted ${fmtDate(table.submittedAt)}`}
+        </span>
+        <button
+          onClick={submit}
+          disabled={!!busy || filled === 0}
+          title={filled === 0 ? 'Fill in at least one cell' : undefined}
+          className="bg-violet-600 text-white px-4 py-2 rounded-md text-sm font-medium hover:bg-violet-700 disabled:opacity-50"
+        >
+          {busy === 'reporting' ? 'Kara is writing the report…' : table.submittedAt ? 'Resubmit and rewrite report' : 'Submit and write report'}
+        </button>
+      </div>
     </div>
   );
 }
