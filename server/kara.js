@@ -14,11 +14,14 @@
 // transcript, answers and report are kept.
 //
 // A check-in runs in one of two modes. "conversation": Kara asks one question
-// at a time. "table": Kara turns the playbook into a table up front (a row per
-// key result, a column per question, the columns split into two sections:
-// done last week and planned this week) that the person fills in and submits;
-// the filled cells become the recorded answers and the report is written from
-// them. The table mode is open to people who have checked in at least once.
+// at a time. "table": the person lists what got done last week and what's
+// planned this week, each item as a one-line summary, story points (roughly
+// hours) and why it matters (the higher-level goal it serves), and submits;
+// the items become the recorded answers and the report is written from them.
+// Kara opens the table with an intro and the goals the items likely serve,
+// which the "why" field suggests. The table mode is open to people who have
+// checked in at least once. (Tables from before items, a grid of questions
+// per key result, can no longer be edited; their answers and report remain.)
 
 import Anthropic from '@anthropic-ai/sdk';
 import { readFileSync, writeFileSync, existsSync, mkdirSync, unlinkSync } from 'fs';
@@ -30,12 +33,12 @@ const MESSAGE_CAP = 8000;
 const CHECKIN_LIMIT = 200;
 const CONTEXT_OBJECTIVE_LIMIT = 60;
 const MODES = ['conversation', 'table'];
-const TABLE_ROW_LIMIT = 40;
-const TABLE_COLUMN_LIMIT = 8;
-const CELL_CAP = 4000;
+const TABLE_GOAL_LIMIT = 40;
+const TABLE_ITEM_LIMIT = 50;
+const ITEM_TEXT_CAP = 500;
+const POINTS_MAX = 1000;
 // The two sections of a tabular check-in, in display order.
 const TABLE_SECTIONS = { done: 'Done last week', planned: 'Planned this week' };
-const SECTION_DEFAULT = { done: 'What got done?', planned: "What's planned?" };
 
 const DEFAULT_PLAYBOOK = `# Kara's playbook
 
@@ -110,21 +113,7 @@ const TABLE_SCHEMA = {
   type: 'object',
   properties: {
     intro: { type: 'string' },
-    columns: {
-      type: 'array',
-      items: {
-        type: 'object',
-        properties: {
-          section: { type: 'string', enum: Object.keys(TABLE_SECTIONS) },
-          question: { type: 'string' },
-          hint: { type: 'string' },
-          options: { type: 'array', items: { type: 'string' } },
-        },
-        required: ['section', 'question', 'hint', 'options'],
-        additionalProperties: false,
-      },
-    },
-    rows: {
+    goals: {
       type: 'array',
       items: {
         type: 'object',
@@ -137,7 +126,7 @@ const TABLE_SCHEMA = {
       },
     },
   },
-  required: ['intro', 'columns', 'rows'],
+  required: ['intro', 'goals'],
   additionalProperties: false,
 };
 
@@ -150,12 +139,11 @@ The program owner wrote the playbook below. It defines how a check-in should run
 ${playbook}
 </playbook>
 
-This check-in is tabular: instead of a conversation, you prepare a table up front that the person fills in on their own, all at once. The user message holds the person's OKR data (a snapshot taken now) and the goal of this check-in.
+This check-in is tabular: instead of a conversation, the person fills in a table on their own, all at once. It has two sections, "${TABLE_SECTIONS.done}" and "${TABLE_SECTIONS.planned}". In each, they list items, and each item has a one-line summary, story points (roughly the hours it took or will take), and why it needed doing: the higher-level goal it serves. The user message holds the person's OKR data (a snapshot taken now) and the goal of this check-in.
 
-Turn the playbook into the table:
-- "columns": the questions the playbook asks about each key result, in order, as short column headings phrased as questions (at most ${TABLE_COLUMN_LIMIT}). The table has two sections, and each column belongs to one: "section" is "done" for looking back (${TABLE_SECTIONS.done}: what got done, progress, what changed, blockers hit) or "planned" for looking ahead (${TABLE_SECTIONS.planned}: next steps and dates, plans, help needed). Give each section at least one column. "hint" is a few words on what a good answer holds (for example "a number or a date"), or empty. "options" lists the fixed answers when the playbook gives a set of choices for that question, otherwise empty.
-- "rows": the key results (or objectives) the goal calls for, using their exact names as "topic" (at most ${TABLE_ROW_LIMIT}). "detail" is one line on where each stands in the data (progress, status, next step). If the playbook asks about things beyond individual key results (for example, anything not captured in their objectives, or the plan for next week), add a row for each with a short topic and an empty detail.
-- "intro": one or two sentences shown above the table: what the check-in covers and how to fill it in. No greeting beyond a few words.
+Prepare the table:
+- "goals": the objectives and key results their items are most likely to serve, most relevant first, using their exact names as "topic" (at most ${TABLE_GOAL_LIMIT}). They are offered as suggestions for each item's "why". "detail" is one line on where each stands in the data (progress, status, next step).
+- "intro": one or two sentences shown above the table: what the check-in covers and how to fill it in, in the spirit of the playbook. No greeting beyond a few words.
 
 Respond with JSON only.`;
 }
@@ -480,7 +468,7 @@ export function registerKaraRoutes(app, { requireAuth, getUsers, saveUsers, getO
   const hasCheckedIn = (checkins) => checkins.some(c =>
     c.messages.some(m => m.role === 'user' && !m.resume) || c.table?.submittedAt);
 
-  // Tabular check-in: Kara lays out the table from the playbook and context.
+  // Tabular check-in: Kara writes the intro and the goals items may serve.
   async function buildTable(checkin) {
     const request = {
       model: KARA_MODEL,
@@ -505,25 +493,9 @@ export function registerKaraRoutes(app, { requireAuth, getUsers, saveUsers, getO
       throw Object.assign(new Error('Kara could not lay out the table. Try again.'), { status: 502 });
     }
     const str = (v) => (typeof v === 'string' ? v.trim() : '');
-    const given = (Array.isArray(out.columns) ? out.columns : [])
-      .filter(c => str(c?.question)).slice(0, TABLE_COLUMN_LIMIT)
-      .map(c => ({
-        section: c.section in TABLE_SECTIONS ? c.section : 'done',
-        question: str(c.question),
-        hint: str(c.hint),
-        options: (Array.isArray(c.options) ? c.options : []).map(str).filter(Boolean).slice(0, 12),
-      }));
-    // Section by section, each with at least one column.
-    const columns = Object.keys(TABLE_SECTIONS).flatMap(section => {
-      const mine = given.filter(c => c.section === section);
-      return mine.length ? mine : [{ section, question: SECTION_DEFAULT[section], hint: '', options: [] }];
-    }).map((c, i) => ({ id: `c${i + 1}`, ...c }));
-    const rows = (Array.isArray(out.rows) ? out.rows : [])
-      .filter(r => str(r?.topic)).slice(0, TABLE_ROW_LIMIT)
-      .map((r, i) => ({ id: `r${i + 1}`, topic: str(r.topic), detail: str(r.detail) }));
-    if (!rows.length) {
-      throw Object.assign(new Error('Kara could not lay out the table. Try again.'), { status: 502 });
-    }
+    const goals = (Array.isArray(out.goals) ? out.goals : [])
+      .filter(g => str(g?.topic)).slice(0, TABLE_GOAL_LIMIT)
+      .map((g, i) => ({ id: `g${i + 1}`, topic: str(g.topic), detail: str(g.detail) }));
     const at = new Date().toISOString();
     const id = newId('km');
     savePrompt(checkin.id, id, {
@@ -531,38 +503,50 @@ export function registerKaraRoutes(app, { requireAuth, getUsers, saveUsers, getO
       request,
       response: { model: response.model, stop_reason: response.stop_reason, usage: response.usage, text: raw },
     });
-    const intro = str(out.intro) || 'Fill in what you can for each row, then submit.';
+    const intro = str(out.intro) || 'List what got done last week and what you plan to get done this week, then submit.';
     checkin.messages = [{ id, role: 'kara', text: intro, raw, at }];
-    checkin.table = { columns, rows, cells: {}, savedAt: null, submittedAt: null };
+    checkin.table = { goals, items: { done: [], planned: [] }, savedAt: null, submittedAt: null };
     checkin.updatedAt = at;
   }
 
-  // Keep only cells that belong to the table, as trimmed, capped text.
-  function cleanCells(table, cells) {
+  // Tables from before items (a grid of questions per key result).
+  const isLegacyTable = (table) => !table.items;
+
+  // Keep the items as trimmed, capped fields; drop items left entirely empty.
+  function cleanItems(items) {
+    const text = (v) => (typeof v === 'string' ? v.trim().slice(0, ITEM_TEXT_CAP) : '');
     const out = {};
-    if (!cells || typeof cells !== 'object') return out;
-    for (const row of table.rows) {
-      for (const col of table.columns) {
-        const v = cells[row.id]?.[col.id];
-        if (typeof v === 'string' && v.trim()) (out[row.id] ||= {})[col.id] = v.slice(0, CELL_CAP);
-      }
+    for (const section of Object.keys(TABLE_SECTIONS)) {
+      const list = Array.isArray(items?.[section]) ? items[section] : [];
+      out[section] = list.slice(0, TABLE_ITEM_LIMIT).map(item => {
+        const n = item?.points === '' || item?.points == null ? NaN : Number(item.points);
+        return {
+          id: typeof item?.id === 'string' && /^[A-Za-z0-9_-]{1,40}$/.test(item.id) ? item.id : newId('ti'),
+          summary: text(item?.summary),
+          points: Number.isFinite(n) && n >= 0 ? Math.min(POINTS_MAX, Math.round(n * 10) / 10) : null,
+          why: text(item?.why),
+        };
+      }).filter(item => item.summary || item.points != null || item.why);
     }
     return out;
   }
 
-  // A column's question with its section, as recorded and reported.
-  // (Tables made before sections have none.)
-  const columnLabel = (c) => (c.section ? `${TABLE_SECTIONS[c.section]}: ${c.question}` : c.question);
+  const pointsLabel = (p) => (p == null ? 'no points given' : `${p} point${p === 1 ? '' : 's'}`);
 
   // The filled-in table as text, for the report.
   function tableTranscript(checkin) {
     const { table } = checkin;
-    const lines = [`Kara: ${checkin.messages[0]?.text || ''}`, '', 'The person filled in this table (one block per row; empty cells left out):'];
-    for (const row of table.rows) {
-      lines.push('', `## ${row.topic}${row.detail ? ` (${row.detail})` : ''}`);
-      const filled = table.columns.filter(c => table.cells[row.id]?.[c.id]);
-      if (!filled.length) lines.push('(left blank)');
-      for (const c of filled) lines.push(`- ${columnLabel(c)}: ${table.cells[row.id][c.id]}`);
+    const lines = [`Kara: ${checkin.messages[0]?.text || ''}`, '', 'The person filled in the check-in table. Story points are roughly hours.'];
+    if (isLegacyTable(table)) {
+      lines.push('', ...checkin.answers.map(a => `- [${a.topic}] ${a.question}: ${a.answer}`));
+      return lines.join('\n');
+    }
+    for (const [section, title] of Object.entries(TABLE_SECTIONS)) {
+      const list = table.items[section] || [];
+      const total = list.reduce((n, i) => n + (i.points || 0), 0);
+      lines.push('', `## ${title} (${list.length} item${list.length === 1 ? '' : 's'}, ${total} points)`);
+      if (!list.length) lines.push('(nothing listed)');
+      for (const i of list) lines.push(`- ${i.summary} (${pointsLabel(i.points)}). Why: ${i.why || '(not given)'}`);
     }
     return lines.join('\n');
   }
@@ -836,34 +820,41 @@ export function registerKaraRoutes(app, { requireAuth, getUsers, saveUsers, getO
     res.json({ checkin: clientCheckin(checkin) });
   });
 
-  // Tabular check-in: save the cells as a draft.
+  // Tabular check-in: save the items as a draft.
   app.put('/api/kara/checkins/:id/table', requireAuth, (req, res) => {
     const checkin = getCheckins(req.user.email).find(c => c.id === req.params.id);
     if (!checkin?.table) return res.status(404).json({ error: 'Check-in table not found' });
-    checkin.table.cells = cleanCells(checkin.table, req.body?.cells);
+    if (isLegacyTable(checkin.table)) return res.status(409).json({ error: 'This check-in uses an older table that can no longer be edited.' });
+    checkin.table.items = cleanItems(req.body?.items);
     checkin.table.savedAt = checkin.updatedAt = new Date().toISOString();
     saveCheckin(req.user.email, checkin);
     res.json({ checkin: clientCheckin(checkin) });
   });
 
-  // Tabular check-in: submit the table. Filled cells become the recorded
-  // answers (replacing those of an earlier submit), then Kara writes the
-  // report. If the report fails, the answers are kept and it can be retried.
+  // Tabular check-in: submit the table. Each item becomes a recorded answer
+  // (replacing those of an earlier submit), then Kara writes the report. If
+  // the report fails, the answers are kept and it can be retried.
   app.post('/api/kara/checkins/:id/table/submit', requireAuth, async (req, res) => {
     const checkin = getCheckins(req.user.email).find(c => c.id === req.params.id);
     if (!checkin?.table) return res.status(404).json({ error: 'Check-in table not found' });
     const { table } = checkin;
-    table.cells = cleanCells(table, req.body?.cells);
-    const at = new Date().toISOString();
-    const answers = [];
-    for (const row of table.rows) {
-      for (const col of table.columns) {
-        const v = table.cells[row.id]?.[col.id];
-        if (v) answers.push({ topic: row.topic, question: columnLabel(col), answer: v, at });
-      }
+    if (isLegacyTable(table)) return res.status(409).json({ error: 'This check-in uses an older table that can no longer be edited.' });
+    const items = cleanItems(req.body?.items);
+    table.items = items;
+    const all = Object.values(items).flat();
+    if (!all.length) return res.status(400).json({ error: 'Add at least one item before submitting.' });
+    if (all.some(i => !i.summary)) {
+      table.savedAt = checkin.updatedAt = new Date().toISOString();
+      saveCheckin(req.user.email, checkin);
+      return res.status(400).json({ error: 'Every item needs a one-line summary.' });
     }
-    if (!answers.length) return res.status(400).json({ error: 'Fill in at least one cell before submitting.' });
-    checkin.answers = answers;
+    const at = new Date().toISOString();
+    checkin.answers = Object.entries(TABLE_SECTIONS).flatMap(([section, title]) => items[section].map(i => ({
+      topic: i.why || 'No goal given',
+      question: title,
+      answer: `${i.summary} (${pointsLabel(i.points)})`,
+      at,
+    })));
     table.savedAt = table.submittedAt = checkin.updatedAt = at;
     checkin.status = 'wrapping-up';
     saveCheckin(req.user.email, checkin);

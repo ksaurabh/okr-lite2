@@ -40,17 +40,19 @@ interface Proposal {
 }
 
 // A tabular check-in: Kara's questions as columns, key results as rows.
-type Cells = Record<string, Record<string, string>>;
 type TableSection = 'done' | 'planned';
-const TABLE_SECTIONS: { key: TableSection; title: string; blurb: string }[] = [
-  { key: 'done', title: 'Done last week', blurb: 'Look back: what got done and what changed.' },
-  { key: 'planned', title: 'Planned this week', blurb: 'Look ahead: what comes next and when.' },
+const TABLE_SECTIONS: { key: TableSection; title: string; blurb: string; pointsLabel: string; whyLabel: string; add: string }[] = [
+  { key: 'done', title: 'Done last week', blurb: 'What got done last week.', pointsLabel: 'Story points (≈ hours it took)', whyLabel: 'Why did it need to get done?', add: '+ Add what got done' },
+  { key: 'planned', title: 'Planned this week', blurb: 'What needs to get done this week.', pointsLabel: 'Story points (≈ hours it will take)', whyLabel: 'Why does it need to get done?', add: '+ Add what needs to get done' },
 ];
+// One line of a tabular check-in; points are kept as typed until saved.
+interface TableItem { id: string; summary: string; points: number | string | null; why: string }
+type TableItems = Record<TableSection, TableItem[]>;
 interface CheckinTable {
-  // Tables made before sections existed have no section on their columns.
-  columns: { id: string; section?: TableSection; question: string; hint: string; options: string[] }[];
-  rows: { id: string; topic: string; detail: string }[];
-  cells: Cells;
+  // Goals the items likely serve, suggested for "why".
+  goals?: { id: string; topic: string; detail: string }[];
+  // Missing on tables from before items (a grid of questions per key result).
+  items?: TableItems;
   savedAt: string | null;
   submittedAt: string | null;
 }
@@ -363,12 +365,12 @@ export function KaraPage({ onExit }: { onExit: () => void }) {
   };
 
   // Tabular check-in: submitting records the answers and writes the report.
-  const submitTable = (cells: Cells) => {
+  const submitTable = (items: TableItems) => {
     if (!current) return;
     const id = current.id;
     run('reporting', async () => {
       try {
-        const data = await api<{ checkin: Checkin }>(`/checkins/${id}/table/submit`, { method: 'POST', body: JSON.stringify({ cells }) });
+        const data = await api<{ checkin: Checkin }>(`/checkins/${id}/table/submit`, { method: 'POST', body: JSON.stringify({ items }) });
         showCheckin(data.checkin);
         setPane('report');
       } catch (e) {
@@ -873,7 +875,7 @@ export function KaraPage({ onExit }: { onExit: () => void }) {
               canAdmin={!!playbook?.canAdmin}
               onViewPrompt={(messageId) => setPromptFor({ messageId, label: 'the table' })}
               onError={setError}
-              onCellsChange={(cells) => setCurrent(c => (c?.table && c.id === current.id ? { ...c, table: { ...c.table, cells } } : c))}
+              onItemsChange={(items) => setCurrent(c => (c?.table && c.id === current.id ? { ...c, table: { ...c.table, items } } : c))}
               onSubmit={submitTable}
             />
           )}
@@ -1013,32 +1015,48 @@ export function KaraPage({ onExit }: { onExit: () => void }) {
   );
 }
 
-// Tabular check-in: the person fills in the cells (saved as a draft as they
-// type) and submits; Kara then writes the report. A submitted table can be
+const newItemId = () => `ti-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+const pointsOf = (p: TableItem['points']) => {
+  const n = p === '' || p == null ? NaN : Number(p);
+  return Number.isFinite(n) && n >= 0 ? n : 0;
+};
+
+// Tabular check-in: the person lists what got done last week and what's
+// planned this week (summary, story points, why), saved as a draft as they
+// type, and submits; Kara then writes the report. A submitted table can be
 // edited and submitted again.
-function TablePane({ checkin, busy, canAdmin, onViewPrompt, onError, onCellsChange, onSubmit }: {
+function TablePane({ checkin, busy, canAdmin, onViewPrompt, onError, onItemsChange, onSubmit }: {
   checkin: Checkin;
   busy: string | null;
   canAdmin: boolean;
   onViewPrompt: (messageId: string) => void;
   onError: (message: string) => void;
   // Keeps the page's copy current, so switching tabs and back shows the edits.
-  onCellsChange: (cells: Cells) => void;
-  onSubmit: (cells: Cells) => void;
+  onItemsChange: (items: TableItems) => void;
+  onSubmit: (items: TableItems) => void;
 }) {
   const table = checkin.table!;
   const intro = checkin.messages[0];
-  const [cells, setCells] = useState<Cells>(table.cells);
+  // Each empty section of an unsubmitted table opens with a line ready to type into.
+  const [items, setItems] = useState<TableItems>(() => {
+    const start = table.items ?? { done: [], planned: [] };
+    if (!table.items || table.submittedAt) return start;
+    const blank = (list: TableItem[]) => (list.length ? list : [{ id: newItemId(), summary: '', points: '', why: '' }]);
+    return { done: blank(start.done), planned: blank(start.planned) };
+  });
   const [saveState, setSaveState] = useState<'saved' | 'dirty' | 'saving'>('saved');
+  const [focusId, setFocusId] = useState<string | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const latest = useRef(cells);
+  const latest = useRef(items);
+
+  const putDraft = () => api(`/checkins/${checkin.id}/table`, { method: 'PUT', body: JSON.stringify({ items: latest.current }) });
 
   const save = async () => {
     if (timer.current) clearTimeout(timer.current);
     timer.current = null;
     setSaveState('saving');
     try {
-      await api(`/checkins/${checkin.id}/table`, { method: 'PUT', body: JSON.stringify({ cells: latest.current }) });
+      await putDraft();
       setSaveState(s => (s === 'saving' ? 'saved' : s));
     } catch (e) {
       setSaveState('dirty');
@@ -1050,34 +1068,44 @@ function TablePane({ checkin, busy, canAdmin, onViewPrompt, onError, onCellsChan
   useEffect(() => () => {
     if (timer.current) {
       clearTimeout(timer.current);
-      api(`/checkins/${checkin.id}/table`, { method: 'PUT', body: JSON.stringify({ cells: latest.current }) }).catch(() => {});
+      putDraft().catch(() => {});
     }
-  }, [checkin.id]);
+  }, [checkin.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const setCell = (rowId: string, colId: string, value: string) => {
-    const next = { ...cells, [rowId]: { ...cells[rowId], [colId]: value } };
-    setCells(next);
-    onCellsChange(next);
+  const update = (next: TableItems) => {
+    setItems(next);
+    onItemsChange(next);
     latest.current = next;
     setSaveState('dirty');
     if (timer.current) clearTimeout(timer.current);
     timer.current = setTimeout(save, 1000);
   };
-
-  const submit = () => {
-    if (timer.current) clearTimeout(timer.current);
-    timer.current = null;
-    onSubmit(cells);
+  const setField = (section: TableSection, id: string, field: 'summary' | 'points' | 'why', value: string) =>
+    update({ ...items, [section]: items[section].map(i => (i.id === id ? { ...i, [field]: value } : i)) });
+  const addItem = (section: TableSection) => {
+    const id = newItemId();
+    setFocusId(id);
+    update({ ...items, [section]: [...items[section], { id, summary: '', points: '', why: '' }] });
   };
+  const removeItem = (section: TableSection, id: string) =>
+    update({ ...items, [section]: items[section].filter(i => i.id !== id) });
 
-  // Done last week, then Planned this week; one plain table for older check-ins.
-  const groups = table.columns.some(c => c.section)
-    ? TABLE_SECTIONS.map(sec => ({ key: sec.key, title: sec.title, blurb: sec.blurb, columns: table.columns.filter(c => c.section === sec.key) }))
-      .filter(g => g.columns.length)
-    : [{ key: 'all', title: '', blurb: '', columns: table.columns }];
+  if (!table.items) {
+    return (
+      <div className="flex-1 p-6">
+        <p className="text-sm text-gray-600">
+          This check-in uses an older table layout that can no longer be edited. Its answers and report are under the Answers and Report tabs.
+        </p>
+      </div>
+    );
+  }
 
-  const filled = table.rows.reduce((n, r) => n + table.columns.filter(c => cells[r.id]?.[c.id]?.trim()).length, 0);
-  const total = table.rows.length * table.columns.length;
+  const all = [...items.done, ...items.planned];
+  const started = all.filter(i => i.summary.trim() || String(i.points ?? '').trim() || i.why.trim());
+  const missingSummary = started.some(i => !i.summary.trim());
+  const goals = table.goals ?? [];
+  const goalListId = `kara-goals-${checkin.id}`;
+  const field = 'w-full rounded px-2 py-1.5 text-sm border border-gray-200 bg-white focus:border-violet-400 focus:outline-none focus:ring-1 focus:ring-violet-400';
 
   return (
     <div className="flex-1 flex flex-col min-h-0">
@@ -1091,82 +1119,97 @@ function TablePane({ checkin, busy, canAdmin, onViewPrompt, onError, onCellsChan
           )}
         </div>
       </div>
+      <datalist id={goalListId}>
+        {goals.map(g => <option key={g.id} value={g.topic}>{g.detail}</option>)}
+      </datalist>
       <div className="flex-1 overflow-auto px-6 pb-4 space-y-6">
-        {groups.map(group => (
-        <section key={group.key}>
-          {group.title && (
-            <div className="mb-2">
-              <h3 className="text-base font-semibold text-gray-900">{group.title}</h3>
-              <p className="text-xs text-gray-500">{group.blurb}</p>
-            </div>
-          )}
-        <table className="border-separate border-spacing-0 text-sm">
-          <thead>
-            <tr>
-              <th className="sticky top-0 left-0 z-20 bg-gray-50 border-y border-l border-gray-200 px-3 py-2 text-left font-semibold text-gray-700 min-w-[14rem]">
-                Key result
-              </th>
-              {group.columns.map(c => (
-                <th key={c.id} className="sticky top-0 z-10 bg-gray-50 border-y border-l border-gray-200 px-3 py-2 text-left align-top min-w-[14rem] last:border-r">
-                  <span className="block font-semibold text-gray-700">{c.question}</span>
-                  {c.hint && <span className="block text-xs font-normal text-gray-500">{c.hint}</span>}
-                </th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            {table.rows.map(r => (
-              <tr key={r.id}>
-                <th className="sticky left-0 z-10 bg-white border-b border-l border-gray-200 px-3 py-2 text-left align-top font-normal">
-                  <span className="block font-medium text-gray-900">{r.topic}</span>
-                  {r.detail && <span className="block text-xs text-gray-500 mt-0.5">{r.detail}</span>}
-                </th>
-                {group.columns.map(c => {
-                  const value = cells[r.id]?.[c.id] ?? '';
-                  return (
-                    <td key={c.id} className="border-b border-l border-gray-200 p-1 align-top last:border-r">
-                      {c.options.length > 0 && (
-                        <div className="flex flex-wrap gap-1 p-1">
-                          {c.options.map(o => (
-                            <button
-                              key={o}
-                              type="button"
-                              onClick={() => setCell(r.id, c.id, value === o ? '' : o)}
-                              className={`px-2 py-0.5 rounded-full border text-xs ${value === o ? 'bg-violet-600 border-violet-600 text-white' : 'border-violet-300 text-violet-800 hover:bg-violet-50'}`}
-                            >
-                              {o}
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                      <textarea
-                        value={value}
-                        onChange={(e) => setCell(r.id, c.id, e.target.value)}
-                        rows={c.options.length ? 1 : 3}
-                        maxLength={4000}
-                        placeholder={c.options.length ? 'Or type…' : ''}
-                        className="w-full resize-y rounded px-2 py-1.5 text-sm border border-transparent hover:border-gray-200 focus:border-violet-400 focus:outline-none focus:ring-1 focus:ring-violet-400"
-                      />
-                    </td>
-                  );
-                })}
-              </tr>
-            ))}
-          </tbody>
-        </table>
-        </section>
-        ))}
+        {TABLE_SECTIONS.map(sec => {
+          const list = items[sec.key];
+          const total = list.reduce((n, i) => n + pointsOf(i.points), 0);
+          return (
+            <section key={sec.key}>
+              <div className="flex items-baseline justify-between gap-3 mb-2">
+                <div>
+                  <h3 className="text-base font-semibold text-gray-900">{sec.title}</h3>
+                  <p className="text-xs text-gray-500">{sec.blurb}</p>
+                </div>
+                <span className="text-xs text-gray-500">{list.length} item{list.length === 1 ? '' : 's'} · {Math.round(total * 10) / 10} points</span>
+              </div>
+              <table className="w-full border-separate border-spacing-0 text-sm">
+                <thead>
+                  <tr className="text-left text-xs font-semibold text-gray-600">
+                    <th className="bg-gray-50 border-y border-l border-gray-200 px-3 py-2 w-[45%]">One-line summary</th>
+                    <th className="bg-gray-50 border-y border-l border-gray-200 px-3 py-2 w-40">{sec.pointsLabel}</th>
+                    <th className="bg-gray-50 border-y border-l border-gray-200 px-3 py-2">{sec.whyLabel} <span className="font-normal text-gray-500">(the higher-level goal)</span></th>
+                    <th className="bg-gray-50 border-y border-x border-gray-200 w-10" aria-label="Remove" />
+                  </tr>
+                </thead>
+                <tbody>
+                  {list.map(item => (
+                    <tr key={item.id}>
+                      <td className="border-b border-l border-gray-200 p-1 align-top">
+                        <input
+                          value={item.summary}
+                          autoFocus={item.id === focusId}
+                          onChange={(e) => setField(sec.key, item.id, 'summary', e.target.value)}
+                          onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); addItem(sec.key); } }}
+                          maxLength={500}
+                          placeholder="What it was, in one line"
+                          className={field}
+                        />
+                      </td>
+                      <td className="border-b border-l border-gray-200 p-1 align-top">
+                        <input
+                          type="number"
+                          min={0}
+                          step={0.5}
+                          value={item.points ?? ''}
+                          onChange={(e) => setField(sec.key, item.id, 'points', e.target.value)}
+                          placeholder="hours"
+                          className={field}
+                        />
+                      </td>
+                      <td className="border-b border-l border-gray-200 p-1 align-top">
+                        <input
+                          list={goalListId}
+                          value={item.why}
+                          onChange={(e) => setField(sec.key, item.id, 'why', e.target.value)}
+                          onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); addItem(sec.key); } }}
+                          maxLength={500}
+                          placeholder={goals.length ? 'Pick a goal or type one' : 'The goal it serves'}
+                          className={field}
+                        />
+                      </td>
+                      <td className="border-b border-x border-gray-200 text-center align-middle">
+                        <button
+                          onClick={() => removeItem(sec.key, item.id)}
+                          title="Remove this item"
+                          className="text-gray-400 hover:text-red-600 text-xs px-2"
+                        >
+                          ✕
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <button onClick={() => addItem(sec.key)} className="mt-2 text-sm text-violet-700 hover:underline">{sec.add}</button>
+            </section>
+          );
+        })}
       </div>
       <div className="flex items-center justify-between gap-3 px-6 py-3 border-t border-gray-200">
         <span className="text-xs text-gray-500">
-          {filled} of {total} cells filled ·{' '}
-          {saveState === 'saving' ? 'Saving…' : saveState === 'dirty' ? 'Unsaved changes' : 'Draft saved'}
+          {missingSummary
+            ? <span className="text-amber-700">Every item needs a one-line summary.</span>
+            : <>Enter adds a line ·{' '}</>}
+          {!missingSummary && (saveState === 'saving' ? 'Saving…' : saveState === 'dirty' ? 'Unsaved changes' : 'Draft saved')}
           {table.submittedAt && ` · Submitted ${fmtDate(table.submittedAt)}`}
         </span>
         <button
-          onClick={submit}
-          disabled={!!busy || filled === 0}
-          title={filled === 0 ? 'Fill in at least one cell' : undefined}
+          onClick={() => { if (timer.current) clearTimeout(timer.current); timer.current = null; onSubmit(items); }}
+          disabled={!!busy || started.length === 0 || missingSummary}
+          title={started.length === 0 ? 'Add at least one item' : missingSummary ? 'Every item needs a one-line summary' : undefined}
           className="bg-violet-600 text-white px-4 py-2 rounded-md text-sm font-medium hover:bg-violet-700 disabled:opacity-50"
         >
           {busy === 'reporting' ? 'Kara is writing the report…' : table.submittedAt ? 'Resubmit and rewrite report' : 'Submit and write report'}
