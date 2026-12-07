@@ -15,7 +15,8 @@
 //
 // A check-in runs in one of two modes. "conversation": Kara asks one question
 // at a time. "table": Kara turns the playbook into a table up front (a row per
-// key result, a column per question) that the person fills in and submits;
+// key result, a column per question, the columns split into two sections:
+// done last week and planned this week) that the person fills in and submits;
 // the filled cells become the recorded answers and the report is written from
 // them. The table mode is open to people who have checked in at least once.
 
@@ -32,6 +33,9 @@ const MODES = ['conversation', 'table'];
 const TABLE_ROW_LIMIT = 40;
 const TABLE_COLUMN_LIMIT = 8;
 const CELL_CAP = 4000;
+// The two sections of a tabular check-in, in display order.
+const TABLE_SECTIONS = { done: 'Done last week', planned: 'Planned this week' };
+const SECTION_DEFAULT = { done: 'What got done?', planned: "What's planned?" };
 
 const DEFAULT_PLAYBOOK = `# Kara's playbook
 
@@ -111,11 +115,12 @@ const TABLE_SCHEMA = {
       items: {
         type: 'object',
         properties: {
+          section: { type: 'string', enum: Object.keys(TABLE_SECTIONS) },
           question: { type: 'string' },
           hint: { type: 'string' },
           options: { type: 'array', items: { type: 'string' } },
         },
-        required: ['question', 'hint', 'options'],
+        required: ['section', 'question', 'hint', 'options'],
         additionalProperties: false,
       },
     },
@@ -148,7 +153,7 @@ ${playbook}
 This check-in is tabular: instead of a conversation, you prepare a table up front that the person fills in on their own, all at once. The user message holds the person's OKR data (a snapshot taken now) and the goal of this check-in.
 
 Turn the playbook into the table:
-- "columns": the questions the playbook asks about each key result, in order, as short column headings phrased as questions (at most ${TABLE_COLUMN_LIMIT}). "hint" is a few words on what a good answer holds (for example "a number or a date"), or empty. "options" lists the fixed answers when the playbook gives a set of choices for that question, otherwise empty.
+- "columns": the questions the playbook asks about each key result, in order, as short column headings phrased as questions (at most ${TABLE_COLUMN_LIMIT}). The table has two sections, and each column belongs to one: "section" is "done" for looking back (${TABLE_SECTIONS.done}: what got done, progress, what changed, blockers hit) or "planned" for looking ahead (${TABLE_SECTIONS.planned}: next steps and dates, plans, help needed). Give each section at least one column. "hint" is a few words on what a good answer holds (for example "a number or a date"), or empty. "options" lists the fixed answers when the playbook gives a set of choices for that question, otherwise empty.
 - "rows": the key results (or objectives) the goal calls for, using their exact names as "topic" (at most ${TABLE_ROW_LIMIT}). "detail" is one line on where each stands in the data (progress, status, next step). If the playbook asks about things beyond individual key results (for example, anything not captured in their objectives, or the plan for next week), add a row for each with a short topic and an empty detail.
 - "intro": one or two sentences shown above the table: what the check-in covers and how to fill it in. No greeting beyond a few words.
 
@@ -500,18 +505,23 @@ export function registerKaraRoutes(app, { requireAuth, getUsers, saveUsers, getO
       throw Object.assign(new Error('Kara could not lay out the table. Try again.'), { status: 502 });
     }
     const str = (v) => (typeof v === 'string' ? v.trim() : '');
-    const columns = (Array.isArray(out.columns) ? out.columns : [])
+    const given = (Array.isArray(out.columns) ? out.columns : [])
       .filter(c => str(c?.question)).slice(0, TABLE_COLUMN_LIMIT)
-      .map((c, i) => ({
-        id: `c${i + 1}`,
+      .map(c => ({
+        section: c.section in TABLE_SECTIONS ? c.section : 'done',
         question: str(c.question),
         hint: str(c.hint),
         options: (Array.isArray(c.options) ? c.options : []).map(str).filter(Boolean).slice(0, 12),
       }));
+    // Section by section, each with at least one column.
+    const columns = Object.keys(TABLE_SECTIONS).flatMap(section => {
+      const mine = given.filter(c => c.section === section);
+      return mine.length ? mine : [{ section, question: SECTION_DEFAULT[section], hint: '', options: [] }];
+    }).map((c, i) => ({ id: `c${i + 1}`, ...c }));
     const rows = (Array.isArray(out.rows) ? out.rows : [])
       .filter(r => str(r?.topic)).slice(0, TABLE_ROW_LIMIT)
       .map((r, i) => ({ id: `r${i + 1}`, topic: str(r.topic), detail: str(r.detail) }));
-    if (!columns.length || !rows.length) {
+    if (!rows.length) {
       throw Object.assign(new Error('Kara could not lay out the table. Try again.'), { status: 502 });
     }
     const at = new Date().toISOString();
@@ -540,6 +550,10 @@ export function registerKaraRoutes(app, { requireAuth, getUsers, saveUsers, getO
     return out;
   }
 
+  // A column's question with its section, as recorded and reported.
+  // (Tables made before sections have none.)
+  const columnLabel = (c) => (c.section ? `${TABLE_SECTIONS[c.section]}: ${c.question}` : c.question);
+
   // The filled-in table as text, for the report.
   function tableTranscript(checkin) {
     const { table } = checkin;
@@ -548,7 +562,7 @@ export function registerKaraRoutes(app, { requireAuth, getUsers, saveUsers, getO
       lines.push('', `## ${row.topic}${row.detail ? ` (${row.detail})` : ''}`);
       const filled = table.columns.filter(c => table.cells[row.id]?.[c.id]);
       if (!filled.length) lines.push('(left blank)');
-      for (const c of filled) lines.push(`- ${c.question}: ${table.cells[row.id][c.id]}`);
+      for (const c of filled) lines.push(`- ${columnLabel(c)}: ${table.cells[row.id][c.id]}`);
     }
     return lines.join('\n');
   }
@@ -845,7 +859,7 @@ export function registerKaraRoutes(app, { requireAuth, getUsers, saveUsers, getO
     for (const row of table.rows) {
       for (const col of table.columns) {
         const v = table.cells[row.id]?.[col.id];
-        if (v) answers.push({ topic: row.topic, question: col.question, answer: v, at });
+        if (v) answers.push({ topic: row.topic, question: columnLabel(col), answer: v, at });
       }
     }
     if (!answers.length) return res.status(400).json({ error: 'Fill in at least one cell before submitting.' });

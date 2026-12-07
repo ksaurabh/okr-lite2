@@ -41,8 +41,14 @@ interface Proposal {
 
 // A tabular check-in: Kara's questions as columns, key results as rows.
 type Cells = Record<string, Record<string, string>>;
+type TableSection = 'done' | 'planned';
+const TABLE_SECTIONS: { key: TableSection; title: string; blurb: string }[] = [
+  { key: 'done', title: 'Done last week', blurb: 'Look back: what got done and what changed.' },
+  { key: 'planned', title: 'Planned this week', blurb: 'Look ahead: what comes next and when.' },
+];
 interface CheckinTable {
-  columns: { id: string; question: string; hint: string; options: string[] }[];
+  // Tables made before sections existed have no section on their columns.
+  columns: { id: string; section?: TableSection; question: string; hint: string; options: string[] }[];
   rows: { id: string; topic: string; detail: string }[];
   cells: Cells;
   savedAt: string | null;
@@ -1064,6 +1070,12 @@ function TablePane({ checkin, busy, canAdmin, onViewPrompt, onError, onCellsChan
     onSubmit(cells);
   };
 
+  // Done last week, then Planned this week; one plain table for older check-ins.
+  const groups = table.columns.some(c => c.section)
+    ? TABLE_SECTIONS.map(sec => ({ key: sec.key, title: sec.title, blurb: sec.blurb, columns: table.columns.filter(c => c.section === sec.key) }))
+      .filter(g => g.columns.length)
+    : [{ key: 'all', title: '', blurb: '', columns: table.columns }];
+
   const filled = table.rows.reduce((n, r) => n + table.columns.filter(c => cells[r.id]?.[c.id]?.trim()).length, 0);
   const total = table.rows.length * table.columns.length;
 
@@ -1079,14 +1091,22 @@ function TablePane({ checkin, busy, canAdmin, onViewPrompt, onError, onCellsChan
           )}
         </div>
       </div>
-      <div className="flex-1 overflow-auto px-6">
+      <div className="flex-1 overflow-auto px-6 pb-4 space-y-6">
+        {groups.map(group => (
+        <section key={group.key}>
+          {group.title && (
+            <div className="mb-2">
+              <h3 className="text-base font-semibold text-gray-900">{group.title}</h3>
+              <p className="text-xs text-gray-500">{group.blurb}</p>
+            </div>
+          )}
         <table className="border-separate border-spacing-0 text-sm">
           <thead>
             <tr>
               <th className="sticky top-0 left-0 z-20 bg-gray-50 border-y border-l border-gray-200 px-3 py-2 text-left font-semibold text-gray-700 min-w-[14rem]">
                 Key result
               </th>
-              {table.columns.map(c => (
+              {group.columns.map(c => (
                 <th key={c.id} className="sticky top-0 z-10 bg-gray-50 border-y border-l border-gray-200 px-3 py-2 text-left align-top min-w-[14rem] last:border-r">
                   <span className="block font-semibold text-gray-700">{c.question}</span>
                   {c.hint && <span className="block text-xs font-normal text-gray-500">{c.hint}</span>}
@@ -1101,7 +1121,7 @@ function TablePane({ checkin, busy, canAdmin, onViewPrompt, onError, onCellsChan
                   <span className="block font-medium text-gray-900">{r.topic}</span>
                   {r.detail && <span className="block text-xs text-gray-500 mt-0.5">{r.detail}</span>}
                 </th>
-                {table.columns.map(c => {
+                {group.columns.map(c => {
                   const value = cells[r.id]?.[c.id] ?? '';
                   return (
                     <td key={c.id} className="border-b border-l border-gray-200 p-1 align-top last:border-r">
@@ -1134,6 +1154,8 @@ function TablePane({ checkin, busy, canAdmin, onViewPrompt, onError, onCellsChan
             ))}
           </tbody>
         </table>
+        </section>
+        ))}
       </div>
       <div className="flex items-center justify-between gap-3 px-6 py-3 border-t border-gray-200">
         <span className="text-xs text-gray-500">
